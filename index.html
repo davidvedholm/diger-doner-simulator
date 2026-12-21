@@ -1,0 +1,2390 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#141819">
+  <title>Berlin Döner Imbiss — Spätschicht</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: #141819;
+      color: #f7efe2;
+    }
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    body { background: #141819; }
+    #game { position: fixed; inset: 0; }
+    #hud {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      touch-action: none;
+      pointer-events: auto;
+      cursor: pointer;
+    }
+    #loading {
+      position: fixed;
+      z-index: 5;
+      inset: auto 16px 16px;
+      margin: auto;
+      width: min(520px, calc(100% - 32px));
+      padding: 14px 18px;
+      border: 1px solid #c97f32;
+      border-radius: 12px;
+      background: rgba(18, 22, 23, 0.94);
+      color: #f7efe2;
+      text-align: center;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+<div id="game">
+  <canvas id="hud" aria-label="Game interface"></canvas>
+</div>
+<div id="loading">Loading Three.js from CDN. Open through a local HTTP server with an internet connection.</div>
+<script type="module">
+import * as THREE from "three";
+
+(() => {
+  "use strict";
+
+  const hudCanvas = document.getElementById("hud");
+  const hud = hudCanvas.getContext("2d");
+  const loading = document.getElementById("loading");
+  let renderer, scene, camera, clock;
+  let bootError = "";
+  let elapsed = 0;
+
+  try {
+    renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.8));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.06;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.id = "world";
+    renderer.domElement.setAttribute("aria-label", "First-person Berlin döner shop");
+    renderer.domElement.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block";
+    document.getElementById("game").insertBefore(renderer.domElement, hudCanvas);
+  } catch (error) {
+    bootError = "WebGL could not start: " + error.message;
+  }
+
+  // Shared primitive geometries
+  const geo = {
+    box: new THREE.BoxGeometry(1, 1, 1),
+    sphere: new THREE.SphereGeometry(0.5, 20, 14),
+    cyl: new THREE.CylinderGeometry(0.5, 0.5, 1, 24),
+    cylLow: new THREE.CylinderGeometry(0.5, 0.5, 1, 12),
+    cone: new THREE.ConeGeometry(0.5, 1, 20),
+    plane: new THREE.PlaneGeometry(1, 1),
+    ring: new THREE.RingGeometry(0.11, 0.16, 28)
+  };
+
+  const mats = {};
+
+  // Player starts facing the customer across the glass salad bar (-Z)
+  const PLAYER_START = { x: -0.15, y: 1.60, z: 0.24, yaw: 0, pitch: -0.14 };
+  const player = { ...PLAYER_START, bob: 0 };
+  const keys = Object.create(null);
+
+  // Authentic Berlin Imbiss spatial coordinates
+  // Front customer-facing counter spans z = -1.48 (customer edge) to -0.62 (player edge), top y = 0.97
+  // Backline spits & fridge span z = +1.09 (player edge) to +1.91 (wall edge)
+  const COUNTER_TOP_Y = 0.97;
+  const PREP_BOARD_POS = new THREE.Vector3(-0.15, 0.998, -0.78);
+  const DOOR_POS = new THREE.Vector3(-2.85, 0, -4.55);
+  const CUSTOMER_SPOT = new THREE.Vector3(0.0, 0, -1.92);
+  const QUEUE_SPOT = new THREE.Vector3(1.18, 0, -2.95);
+
+  const stations = {
+    customer: { x: -0.15, z: -0.82, y: 1.65, name: "Customer", action: "Take the order" },
+    bread:    { x: -2.18, z: -0.96, y: 1.28, name: "Fladenbrot & Grill", action: "Toast & place Fladenbrot" },
+    spit:     { x: -0.45, z:  1.26, y: 1.56, name: "Kalbfleisch Spit", action: "Hold E / Click to shave meat" },
+    salad:    { x: -0.15, z: -0.82, y: 1.22, name: "Prep & Salattheke", action: "Tip meat into bread" },
+    till:     { x:  2.12, z: -0.92, y: 1.38, name: "Kasse / Till", action: "Collect payment" }
+  };
+
+  // Game configuration & state
+  const PRICE_KR = 89;
+  const ORDER_GOAL = 4;
+  const SHIFT_DURATION = 240;
+  const ORDER_DURATION = 55;
+
+  let screen = "title";
+  let served = 0;
+  let earnings = 0;
+  let streak = 0;
+  let shiftLeft = SHIFT_DURATION;
+  let orderLeft = ORDER_DURATION;
+  let won = false;
+
+  // Order progression (streamlined tactile Berlin workflow)
+  let orderActive = false;
+  let breadReady = false;
+  let meatShaved = false;
+  let meatPlaced = false;
+  let saladPlaced = false;
+  let sauceWrapped = false;
+  let kebabServed = false;
+  let paymentDue = false;
+  let sliceProgress = 0;
+
+  // Entities & animation refs
+  let customerNumber = 1;
+  let activeCustomer = null;
+  let queueCustomer = null;
+  let customerTransition = null;
+  let customerMood = 0;
+  let customerNod = 0;
+  let orderQuote = "";
+  let quoteUntil = 0;
+  let message = "";
+  let messageUntil = 0;
+  let floatingCash = null;
+  let target = null;
+
+  let vealSpit = null;
+  let chickenSpit = null;
+  let spitBurners = [];
+  let rotaryKnife = null;
+  let knifeSpin = 0;
+  let grillLid = null;
+  let grillAnim = 0;
+  let tillDrawer = null;
+  let tillOpen = 0;
+  let prepKebab = null;
+  let foilSheet = null;
+  let tongsAnim = null;
+  let bottleAnim = null;
+  let animTongs = null;
+  let animBottle = null;
+  let heldScoop = null;
+  let scoopMeatGroup = null;
+  let carriedBread = null;
+  let markerGroup = null;
+  let markerRing = null;
+  let markerChevron = null;
+
+  let steamSprites = [];
+  let fallingRibbons = [];
+  let particles = [];
+  let handover = null;
+  let ambientStarted = false;
+  let audio = null;
+  let sizzleGain = null;
+  let slicerOsc = null;
+  let slicerGain = null;
+  let buttonRects = {};
+
+  let dragLook = false;
+  let lastMouseX = 0;
+  let lastMouseY = 0;
+  let pointerDownHolding = false;
+  let lastRibbonTime = 0;
+  let lastShaveSound = 0;
+  let toastFlash = 0;
+
+  // ---------- Utility helpers ----------
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function makeTexture(width, height, drawer, repeatX = 1, repeatY = 1, isColor = true) {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    drawer(ctx, width, height);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeatX, repeatY);
+    tex.anisotropy = renderer ? Math.min(renderer.capabilities.getMaxAnisotropy(), 8) : 1;
+    return tex;
+  }
+
+  function addMesh(geometry, material, x = 0, y = 0, z = 0, sx = 1, sy = 1, sz = 1, parent = scene, cast = true, receive = true) {
+    const m = new THREE.Mesh(geometry, material);
+    m.position.set(x, y, z);
+    m.scale.set(sx, sy, sz);
+    m.castShadow = cast;
+    m.receiveShadow = receive;
+    parent.add(m);
+    return m;
+  }
+
+  function box(x, y, z, sx, sy, sz, mat, parent = scene, cast = true, receive = true) {
+    return addMesh(geo.box, mat, x, y, z, sx, sy, sz, parent, cast, receive);
+  }
+  function ball(x, y, z, sx, sy, sz, mat, parent = scene, cast = true, receive = true) {
+    return addMesh(geo.sphere, mat, x, y, z, sx, sy, sz, parent, cast, receive);
+  }
+  function rod(x, y, z, sx, sy, sz, mat, parent = scene, cast = true, receive = true) {
+    return addMesh(geo.cyl, mat, x, y, z, sx, sy, sz, parent, cast, receive);
+  }
+
+  // ---------- Procedural Environment Map (PMREM) ----------
+  function buildEnvironmentMap() {
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    pmrem.compileEquirectangularShader();
+    const envScene = new THREE.Scene();
+    envScene.background = new THREE.Color(0x1f2224);
+
+    // Warm overhead pendant glow panels
+    const warmMat = new THREE.MeshBasicMaterial({ color: 0xffd196 });
+    const coolMat = new THREE.MeshBasicMaterial({ color: 0xdff6ff });
+    const orangeMat = new THREE.MeshBasicMaterial({ color: 0xff7728 });
+    const darkMat = new THREE.MeshBasicMaterial({ color: 0x2a2f32 });
+
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(20, 20), darkMat);
+    floor.rotation.x = -Math.PI / 2; floor.position.y = -3; envScene.add(floor);
+
+    for (const px of [-3, 0, 3]) {
+      const strip = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.8), warmMat);
+      strip.position.set(px, 4.5, -1); strip.rotation.x = Math.PI / 2; envScene.add(strip);
+    }
+    const saladLed = new THREE.Mesh(new THREE.PlaneGeometry(5, 0.7), coolMat);
+    saladLed.position.set(0, 1.5, -3.5); envScene.add(saladLed);
+
+    const grillGlow = new THREE.Mesh(new THREE.PlaneGeometry(3, 2), orangeMat);
+    grillGlow.position.set(0, 1.8, 4.5); grillGlow.rotation.y = Math.PI; envScene.add(grillGlow);
+
+    const streetBlue = new THREE.Mesh(new THREE.PlaneGeometry(8, 3), new THREE.MeshBasicMaterial({ color: 0x3b5878 }));
+    streetBlue.position.set(0, 1.2, -7); envScene.add(streetBlue);
+
+    const rt = pmrem.fromScene(envScene, 0.04);
+    scene.environment = rt.texture;
+    if ("environmentIntensity" in scene) scene.environmentIntensity = 0.72;
+    pmrem.dispose();
+  }
+
+  // ---------- Procedural PBR Materials ----------
+  function createMaterials() {
+    const rng = mulberry32(4207);
+
+    // 1. Subway ceramic tile (backline walls) — color + bump + roughness
+    const subwayColor = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#c9c3b6"; c.fillRect(0, 0, w, h);
+      const rows = 8, cols = 4, tw = w / cols, th = h / rows;
+      for (let r = 0; r < rows; r++) {
+        const off = (r % 2) * (tw * 0.5);
+        for (let col = -1; col <= cols; col++) {
+          const x = col * tw + off, y = r * th;
+          const v = 232 + Math.floor((rng() - 0.5) * 18);
+          const warm = Math.floor(rng() * 8);
+          const grad = c.createLinearGradient(x, y, x, y + th);
+          grad.addColorStop(0, `rgb(${v},${v - 5},${v - 14 - warm})`);
+          grad.addColorStop(0.88, `rgb(${v - 8},${v - 12},${v - 20 - warm})`);
+          grad.addColorStop(1, `rgb(${v - 22},${v - 26},${v - 32})`);
+          c.fillStyle = grad;
+          c.fillRect(x + 2.5, y + 2.5, tw - 5, th - 5);
+          c.fillStyle = "rgba(255,255,255,0.22)";
+          c.fillRect(x + 4, y + 4, tw - 8, 3);
+        }
+      }
+    }, 5, 2.2, true);
+
+    const subwayBump = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#202020"; c.fillRect(0, 0, w, h);
+      const rows = 8, cols = 4, tw = w / cols, th = h / rows;
+      for (let r = 0; r < rows; r++) {
+        const off = (r % 2) * (tw * 0.5);
+        for (let col = -1; col <= cols; col++) {
+          c.fillStyle = "#dedede";
+          c.fillRect(col * tw + off + 3, r * th + 3, tw - 6, th - 6);
+        }
+      }
+    }, 5, 2.2, false);
+
+    const subwayRough = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#e0e0e0"; c.fillRect(0, 0, w, h);
+      const rows = 8, cols = 4, tw = w / cols, th = h / rows;
+      for (let r = 0; r < rows; r++) {
+        const off = (r % 2) * (tw * 0.5);
+        for (let col = -1; col <= cols; col++) {
+          const g = 38 + Math.floor(rng() * 24);
+          c.fillStyle = `rgb(${g},${g},${g})`;
+          c.fillRect(col * tw + off + 3, r * th + 3, tw - 6, th - 6);
+        }
+      }
+    }, 5, 2.2, false);
+
+    // 2. Dark commercial slate / terrazzo floor
+    const floorColor = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#1d2022"; c.fillRect(0, 0, w, h);
+      const step = w / 4;
+      for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+        const base = 42 + ((x + y) % 2) * 7 + Math.floor((rng() - 0.5) * 6);
+        c.fillStyle = `rgb(${base},${base + 2},${base + 4})`;
+        c.fillRect(x * step + 2, y * step + 2, step - 4, step - 4);
+        for (let k = 0; k < 55; k++) {
+          const sx = x * step + 3 + rng() * (step - 6);
+          const sy = y * step + 3 + rng() * (step - 6);
+          const light = rng() > 0.45 ? 110 : 25;
+          c.fillStyle = `rgba(${light},${light - 4},${light - 8},0.32)`;
+          c.fillRect(sx, sy, 1.5 + rng() * 2.5, 1.5 + rng() * 2.5);
+        }
+      }
+    }, 5, 5, true);
+
+    const floorRough = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#d8d8d8"; c.fillRect(0, 0, w, h);
+      const step = w / 4;
+      for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+        const v = 135 + Math.floor(rng() * 45);
+        c.fillStyle = `rgb(${v},${v},${v})`;
+        c.fillRect(x * step + 2, y * step + 2, step - 4, step - 4);
+      }
+      for (let i = 0; i < 60; i++) {
+        c.fillStyle = "rgba(85,85,85,0.22)";
+        c.beginPath(); c.arc(rng() * w, rng() * h, 10 + rng() * 30, 0, Math.PI * 2); c.fill();
+      }
+    }, 5, 5, false);
+
+    // 3. Brushed stainless steel
+    const steelColor = makeTexture(512, 256, (c, w, h) => {
+      c.fillStyle = "#bfc4c7"; c.fillRect(0, 0, w, h);
+      for (let y = 0; y < h; y++) {
+        const s = 175 + Math.floor((rng() - 0.5) * 32);
+        c.fillStyle = `rgba(${s},${s + 2},${s + 4},0.35)`;
+        c.fillRect(0, y, w, 1);
+      }
+    }, 2, 1, true);
+
+    const steelRough = makeTexture(512, 256, (c, w, h) => {
+      c.fillStyle = "#525252"; c.fillRect(0, 0, w, h);
+      for (let y = 0; y < h; y++) {
+        const s = 58 + Math.floor(rng() * 52);
+        c.fillStyle = `rgb(${s},${s},${s})`;
+        c.fillRect(0, y, w, 1);
+      }
+    }, 2, 1, false);
+
+    // 4. Deep emerald-teal vertical Imbiss counter facade tiles
+    const facadeColor = makeTexture(512, 256, (c, w, h) => {
+      c.fillStyle = "#16211e"; c.fillRect(0, 0, w, h);
+      const cols = 16, cw = w / cols;
+      for (let i = 0; i < cols; i++) {
+        const g = 58 + Math.floor(rng() * 24);
+        const grad = c.createLinearGradient(i * cw, 0, (i + 1) * cw, 0);
+        grad.addColorStop(0, `rgb(18,${g - 10},${g - 16})`);
+        grad.addColorStop(0.45, `rgb(28,${g + 16},${g + 6})`);
+        grad.addColorStop(1, `rgb(15,${g - 16},${g - 20})`);
+        c.fillStyle = grad;
+        c.fillRect(i * cw + 2, 2, cw - 4, h - 4);
+      }
+    }, 3.5, 1, true);
+
+    const facadeBump = makeTexture(512, 256, (c, w, h) => {
+      c.fillStyle = "#181818"; c.fillRect(0, 0, w, h);
+      const cols = 16, cw = w / cols;
+      for (let i = 0; i < cols; i++) {
+        c.fillStyle = "#e0e0e0";
+        c.fillRect(i * cw + 3, 2, cw - 6, h - 4);
+      }
+    }, 3.5, 1, false);
+
+    // 5. Warm oak wood (bread rack, shelf)
+    const oakColor = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#8a5a36"; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 160; i++) {
+        const y = rng() * h;
+        c.strokeStyle = rng() > 0.5 ? "rgba(225,180,120,0.12)" : "rgba(45,24,12,0.16)";
+        c.lineWidth = 1 + rng() * 4;
+        c.beginPath(); c.moveTo(0, y); c.bezierCurveTo(w * 0.3, y - 10, w * 0.7, y + 10, w, y + (rng() - 0.5) * 8); c.stroke();
+      }
+    }, 1, 1, true);
+
+    // 6. Stacked roasted Döner meat (veal) — rich layered caramelization + bump
+    const vealColor = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#5a2713"; c.fillRect(0, 0, w, h);
+      for (let y = 0; y < h; y += 3) {
+        const band = rng();
+        let r, g, b;
+        if (band < 0.25) { r = 52; g = 22; b = 11; }         // dark charred crispy rim
+        else if (band < 0.65) { r = 118; g = 55; b = 26; }   // rich roasted veal
+        else if (band < 0.88) { r = 152; g = 78; b = 38; }   // juicy brown highlight
+        else { r = 186; g = 118; b = 68; }                   // thin fat/spice layer
+        c.fillStyle = `rgb(${r + Math.floor((rng() - 0.5) * 18)},${g + Math.floor((rng() - 0.5) * 12)},${b + Math.floor((rng() - 0.5) * 8)})`;
+        c.beginPath();
+        c.moveTo(0, y);
+        for (let x = 0; x <= w; x += 32) c.lineTo(x, y + (rng() - 0.5) * 5);
+        c.lineTo(w, y + 5); c.lineTo(0, y + 5); c.closePath();
+        c.fill();
+      }
+      for (let i = 0; i < 420; i++) {
+        c.fillStyle = rng() > 0.3 ? "rgba(35,12,5,0.42)" : "rgba(255,180,105,0.22)";
+        c.fillRect(rng() * w, rng() * h, 4 + rng() * 14, 2 + rng() * 3);
+      }
+    }, 1, 1, true);
+
+    const meatBump = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#505050"; c.fillRect(0, 0, w, h);
+      for (let y = 0; y < h; y += 4) {
+        const v = 90 + Math.floor(rng() * 145);
+        c.fillStyle = `rgb(${v},${v},${v})`;
+        c.fillRect(0, y, w, 3);
+      }
+    }, 1, 1, false);
+
+    // 7. Stacked chicken Döner (golden marinated poultry)
+    const chickenColor = makeTexture(512, 512, (c, w, h) => {
+      c.fillStyle = "#b9732e"; c.fillRect(0, 0, w, h);
+      for (let y = 0; y < h; y += 3) {
+        const band = rng();
+        const r = band < 0.2 ? 128 : band < 0.7 ? 198 : 226;
+        const g = band < 0.2 ? 68 : band < 0.7 ? 126 : 162;
+        const b = band < 0.2 ? 28 : band < 0.7 ? 48 : 82;
+        c.fillStyle = `rgb(${r},${g},${b})`;
+        c.fillRect(0, y + (rng() - 0.5) * 2, w, 4);
+      }
+      for (let i = 0; i < 360; i++) {
+        c.fillStyle = rng() > 0.4 ? "rgba(95,38,10,0.34)" : "rgba(255,215,140,0.24)";
+        c.fillRect(rng() * w, rng() * h, 5 + rng() * 12, 2);
+      }
+    }, 1, 1, true);
+
+    // 8. Toasted Fladenbrot with sesame & nigella seeds
+    const breadColor = makeTexture(256, 256, (c, w, h) => {
+      c.fillStyle = "#d99d4e"; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 80; i++) {
+        const rx = rng() * w, ry = rng() * h, rad = 8 + rng() * 24;
+        const g = c.createRadialGradient(rx, ry, 2, rx, ry, rad);
+        const dark = rng() > 0.45;
+        g.addColorStop(0, dark ? "rgba(135,70,22,0.45)" : "rgba(248,214,148,0.4)");
+        g.addColorStop(1, "rgba(217,157,78,0)");
+        c.fillStyle = g; c.beginPath(); c.arc(rx, ry, rad, 0, Math.PI * 2); c.fill();
+      }
+      // White sesame + black nigella seeds
+      for (let i = 0; i < 150; i++) {
+        c.save(); c.translate(rng() * w, rng() * h); c.rotate(rng() * Math.PI);
+        c.fillStyle = rng() > 0.3 ? "#f6e5b8" : "#1d1815";
+        c.beginPath(); c.ellipse(0, 0, 2.8, 1.3, 0, 0, Math.PI * 2); c.fill();
+        c.restore();
+      }
+    }, 1, 1, true);
+
+    // 9. Shredded salad textures
+    const lettuceTex = makeTexture(256, 256, (c, w, h) => {
+      c.fillStyle = "#4d9132"; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 260; i++) {
+        c.strokeStyle = rng() > 0.4 ? "#8ad158" : rng() > 0.2 ? "#c7e896" : "#2f6b21";
+        c.lineWidth = 3 + rng() * 5;
+        const x = rng() * w, y = rng() * h;
+        c.beginPath(); c.moveTo(x, y); c.quadraticCurveTo(x + (rng() - 0.5) * 32, y + (rng() - 0.5) * 32, x + (rng() - 0.5) * 44, y + (rng() - 0.5) * 44); c.stroke();
+      }
+    }, 1, 1, true);
+
+    const cabbageTex = makeTexture(256, 256, (c, w, h) => {
+      c.fillStyle = "#5c1646"; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 280; i++) {
+        c.strokeStyle = rng() > 0.45 ? "#9e3079" : rng() > 0.2 ? "#d67ab8" : "#3b0a2d";
+        c.lineWidth = 2.5 + rng() * 4;
+        const x = rng() * w, y = rng() * h;
+        c.beginPath(); c.moveTo(x, y); c.quadraticCurveTo(x + (rng() - 0.5) * 28, y + (rng() - 0.5) * 28, x + (rng() - 0.5) * 40, y + (rng() - 0.5) * 40); c.stroke();
+      }
+    }, 1, 1, true);
+
+    const tomatoMixTex = makeTexture(256, 256, (c, w, h) => {
+      c.fillStyle = "#8a1e16"; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 28; i++) {
+        const x = rng() * w, y = rng() * h, rad = 16 + rng() * 14;
+        if (rng() > 0.42) {
+          c.fillStyle = "#e03e2d"; c.beginPath(); c.arc(x, y, rad, 0, Math.PI * 2); c.fill();
+          c.fillStyle = "#f27862"; c.beginPath(); c.arc(x, y, rad * 0.72, 0, Math.PI * 2); c.fill();
+          c.fillStyle = "#d93121"; c.beginPath(); c.arc(x, y, rad * 0.35, 0, Math.PI * 2); c.fill();
+        } else {
+          c.fillStyle = "#2d7533"; c.beginPath(); c.arc(x, y, rad * 0.85, 0, Math.PI * 2); c.fill();
+          c.fillStyle = "#cbe8b5"; c.beginPath(); c.arc(x, y, rad * 0.72, 0, Math.PI * 2); c.fill();
+          c.fillStyle = "#84bd68"; c.beginPath(); c.arc(x, y, rad * 0.35, 0, Math.PI * 2); c.fill();
+        }
+      }
+    }, 1, 1, true);
+
+    const onionFetaTex = makeTexture(256, 256, (c, w, h) => {
+      c.fillStyle = "#6c4b5c"; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 48; i++) {
+        const x = rng() * w, y = rng() * h;
+        c.strokeStyle = rng() > 0.35 ? "#e8d1df" : "#a84473";
+        c.lineWidth = 4; c.beginPath(); c.arc(x, y, 10 + rng() * 12, 0, Math.PI * 1.4); c.stroke();
+      }
+      // White feta crumbles
+      for (let i = 0; i < 38; i++) {
+        c.fillStyle = rng() > 0.25 ? "#f6f1e4" : "#80b83a";
+        c.fillRect(rng() * w, rng() * h, 8 + rng() * 12, 7 + rng() * 10);
+      }
+    }, 1, 1, true);
+
+    // 10. Crinkled aluminum foil wrap
+    const foilBump = makeTexture(256, 256, (c, w, h) => {
+      c.fillStyle = "#808080"; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 200; i++) {
+        const x = rng() * w, y = rng() * h;
+        c.fillStyle = `rgb(${100 + Math.floor(rng() * 110)},${100 + Math.floor(rng() * 110)},${100 + Math.floor(rng() * 110)})`;
+        c.beginPath(); c.moveTo(x, y); c.lineTo(x + rng() * 24 - 12, y + rng() * 24 - 12); c.lineTo(x + rng() * 24 - 12, y + rng() * 24 - 12); c.closePath(); c.fill();
+      }
+    }, 2, 2, false);
+
+    // 11. Backlit Berlin Imbiss Menu Board (prices in SEK!)
+    const menuTex = makeTexture(1024, 512, (c, w, h) => {
+      const bg = c.createLinearGradient(0, 0, 0, h);
+      bg.addColorStop(0, "#121517"); bg.addColorStop(1, "#1a1410");
+      c.fillStyle = bg; c.fillRect(0, 0, w, h);
+      c.strokeStyle = "#d97a29"; c.lineWidth = 10; c.strokeRect(10, 10, w - 20, h - 20);
+      c.fillStyle = "#d97a29"; c.fillRect(28, 28, w - 56, 78);
+      c.fillStyle = "#fff8eb"; c.textAlign = "left"; c.font = "900 44px system-ui,sans-serif";
+      c.fillText("BERLIN DÖNER IMBISS", 52, 82);
+      c.textAlign = "right"; c.font = "700 28px system-ui,sans-serif";
+      c.fillStyle = "#1d1208"; c.fillText("FRISCH VOM SPIESS", w - 52, 77);
+
+      const items = [
+        ["DÖNER KEBAB", "Kalbfleisch · Salat · Sauce", "89 kr"],
+        ["DÜRÜM DÖNER", "Gerollt im Yufka-Brot", "99 kr"],
+        ["DÖNER BOX", "Mit knusprigen Pommes", "85 kr"],
+        ["HALLOUMI DÖNER", "Gegrillter Käse · Salat", "89 kr"],
+        ["FALAFEL DÖNER", "Hausgemacht · Sesamsauce", "79 kr"]
+      ];
+      let yy = 164;
+      items.forEach(([name, desc, price]) => {
+        c.fillStyle = "#fff2db"; c.textAlign = "left"; c.font = "800 32px system-ui,sans-serif";
+        c.fillText(name, 52, yy);
+        c.fillStyle = "#b8b0a3"; c.font = "500 20px system-ui,sans-serif";
+        c.fillText(desc, 52, yy + 25);
+        c.fillStyle = "#f2b24c"; c.textAlign = "right"; c.font = "900 34px system-ui,sans-serif";
+        c.fillText(price, 635, yy + 4);
+        c.strokeStyle = "rgba(255,235,200,0.12)"; c.lineWidth = 2;
+        c.beginPath(); c.moveTo(52, yy + 39); c.lineTo(635, yy + 39); c.stroke();
+        yy += 66;
+      });
+
+      // Right column: Drinks & Sauces
+      c.fillStyle = "rgba(217,122,41,0.14)"; c.fillRect(675, 130, 310, 340);
+      c.strokeStyle = "rgba(217,122,41,0.45)"; c.lineWidth = 3; c.strokeRect(675, 130, 310, 340);
+      c.fillStyle = "#f2b24c"; c.textAlign = "center"; c.font = "800 26px system-ui,sans-serif";
+      c.fillText("SAUCEN", 830, 170);
+      c.fillStyle = "#e8dfd0"; c.font = "600 21px system-ui,sans-serif";
+      c.fillText("Kräuter · Knoblauch · Scharf", 830, 206);
+      c.fillStyle = "#f2b24c"; c.font = "800 26px system-ui,sans-serif";
+      c.fillText("GETRÄNKE", 830, 276);
+      const drinks = [["Ayran", "25 kr"], ["Club-Mate", "35 kr"], ["Uludağ", "29 kr"], ["Cola", "25 kr"]];
+      drinks.forEach(([d, p], idx) => {
+        c.textAlign = "left"; c.fillStyle = "#fff2db"; c.font = "600 23px system-ui,sans-serif";
+        c.fillText(d, 705, 318 + idx * 36);
+        c.textAlign = "right"; c.fillStyle = "#f2b24c"; c.font = "800 23px system-ui,sans-serif";
+        c.fillText(p, 955, 318 + idx * 36);
+      });
+    }, 1, 1, true);
+
+    const headerTex = makeTexture(1024, 192, (c, w, h) => {
+      c.fillStyle = "#160f0b"; c.fillRect(0, 0, w, h);
+      c.strokeStyle = "#e58932"; c.lineWidth = 8; c.strokeRect(8, 8, w - 16, h - 16);
+      c.textAlign = "center";
+      c.fillStyle = "#ffb961"; c.font = "900 72px system-ui,sans-serif";
+      c.fillText("BERLIN DÖNER", w / 2, 92);
+      c.fillStyle = "#fff0d6"; c.font = "700 30px system-ui,sans-serif";
+      c.fillText("IMBISS  ·  SPÄTSCHICHT  ·  89 kr", w / 2, 146);
+    }, 1, 1, true);
+
+    // 12. Evening Berlin streetscape visible outside the front storefront window
+    const streetTex = makeTexture(1024, 512, (c, w, h) => {
+      const sky = c.createLinearGradient(0, 0, 0, h * 0.72);
+      sky.addColorStop(0, "#0b1320"); sky.addColorStop(0.55, "#192638"); sky.addColorStop(1, "#33292a");
+      c.fillStyle = sky; c.fillRect(0, 0, w, h);
+      // Apartment silhouettes (Altbau blocks)
+      const blocks = [[0, 120, 160], [150, 90, 190], [330, 140, 150], [470, 75, 220], [685, 110, 165], [840, 85, 190]];
+      blocks.forEach(([bx, by, bw]) => {
+        c.fillStyle = "#11161d"; c.fillRect(bx, by, bw, h * 0.76 - by);
+        for (let wy = by + 26; wy < h * 0.65; wy += 44) {
+          for (let wx = bx + 18; wx < bx + bw - 22; wx += 36) {
+            const lit = rng() > 0.56;
+            c.fillStyle = lit ? (rng() > 0.4 ? "rgba(255,200,120,0.75)" : "rgba(180,210,255,0.45)") : "rgba(25,35,48,0.5)";
+            c.fillRect(wx, wy, 18, 26);
+          }
+        }
+      });
+      // Street & wet asphalt glow
+      c.fillStyle = "#15171a"; c.fillRect(0, h * 0.72, w, h * 0.28);
+      for (const lx of [180, 540, 860]) {
+        const g = c.createRadialGradient(lx, h * 0.56, 4, lx, h * 0.56, 110);
+        g.addColorStop(0, "rgba(255,205,125,0.85)");
+        g.addColorStop(1, "rgba(255,160,70,0)");
+        c.fillStyle = g; c.fillRect(lx - 110, h * 0.34, 220, 220);
+        c.fillStyle = "#1e2226"; c.fillRect(lx - 3, h * 0.56, 6, h * 0.2);
+        const refl = c.createRadialGradient(lx, h * 0.85, 8, lx, h * 0.85, 130);
+        refl.addColorStop(0, "rgba(255,180,95,0.34)");
+        refl.addColorStop(1, "rgba(255,140,60,0)");
+        c.fillStyle = refl; c.fillRect(lx - 130, h * 0.72, 260, 140);
+      }
+      // Red/blue subtle distant neon glow
+      const n1 = c.createRadialGradient(360, h * 0.64, 5, 360, h * 0.64, 90);
+      n1.addColorStop(0, "rgba(255,70,80,0.48)"); n1.addColorStop(1, "rgba(255,70,80,0)");
+      c.fillStyle = n1; c.fillRect(270, h * 0.5, 180, 160);
+    }, 1, 1, true);
+
+    // 13. POS screen texture
+    const posTex = makeTexture(256, 192, (c, w, h) => {
+      c.fillStyle = "#102320"; c.fillRect(0, 0, w, h);
+      c.fillStyle = "#22a87b"; c.fillRect(10, 10, w - 20, 38);
+      c.fillStyle = "#fff"; c.font = "bold 20px system-ui"; c.textAlign = "left";
+      c.fillText("KASSE · POS", 20, 36);
+      c.fillStyle = "#ffd180"; c.font = "bold 36px system-ui"; c.textAlign = "right";
+      c.fillText("89 kr", w - 20, 92);
+      c.fillStyle = "#8fd4b8"; c.font = "16px system-ui"; c.textAlign = "left";
+      c.fillText("1x Döner Kebab", 20, 128);
+      c.fillStyle = "#2b423c"; c.fillRect(16, 145, 105, 34); c.fillRect(135, 145, 105, 34);
+      c.fillStyle = "#fff"; c.font = "bold 14px system-ui"; c.textAlign = "center";
+      c.fillText("BAR", 68, 167); c.fillText("KARTE", 187, 167);
+    }, 1, 1, true);
+
+    // Build final PBR materials
+    mats.wallTile = new THREE.MeshStandardMaterial({ map: subwayColor, bumpMap: subwayBump, bumpScale: 0.015, roughnessMap: subwayRough, roughness: 0.9, metalness: 0.02 });
+    mats.floor = new THREE.MeshStandardMaterial({ map: floorColor, roughnessMap: floorRough, roughness: 0.95, metalness: 0.06 });
+    mats.ceiling = new THREE.MeshStandardMaterial({ color: 0x1a1e20, roughness: 0.92 });
+    mats.steel = new THREE.MeshStandardMaterial({ map: steelColor, roughnessMap: steelRough, metalness: 0.88, roughness: 0.48 });
+    mats.steelDark = new THREE.MeshStandardMaterial({ color: 0x3b4144, roughnessMap: steelRough, metalness: 0.78, roughness: 0.45 });
+    mats.chrome = new THREE.MeshStandardMaterial({ color: 0xdce2e5, metalness: 0.95, roughness: 0.14 });
+    mats.counterFacade = new THREE.MeshStandardMaterial({ map: facadeColor, bumpMap: facadeBump, bumpScale: 0.02, roughness: 0.34, metalness: 0.08 });
+    mats.brass = new THREE.MeshStandardMaterial({ color: 0xc99642, metalness: 0.78, roughness: 0.34 });
+    mats.oak = new THREE.MeshStandardMaterial({ map: oakColor, roughness: 0.68 });
+    mats.black = new THREE.MeshStandardMaterial({ color: 0x181b1d, roughness: 0.58, metalness: 0.25 });
+    mats.rubber = new THREE.MeshStandardMaterial({ color: 0x151718, roughness: 0.92 });
+    mats.glass = new THREE.MeshPhysicalMaterial({ color: 0xdbf4ee, transparent: true, opacity: 0.22, roughness: 0.08, metalness: 0.05, reflectivity: 0.9, side: THREE.DoubleSide, depthWrite: false });
+    mats.veal = new THREE.MeshStandardMaterial({ map: vealColor, bumpMap: meatBump, bumpScale: 0.022, roughness: 0.54, metalness: 0.05 });
+    mats.vealInner = new THREE.MeshStandardMaterial({ color: 0x9c5538, roughness: 0.62 });
+    mats.chicken = new THREE.MeshStandardMaterial({ map: chickenColor, bumpMap: meatBump, bumpScale: 0.018, roughness: 0.52 });
+    mats.meatRibbon = new THREE.MeshStandardMaterial({ map: vealColor, roughness: 0.5, side: THREE.DoubleSide });
+    mats.bread = new THREE.MeshStandardMaterial({ map: breadColor, roughness: 0.88 });
+    mats.breadCrumb = new THREE.MeshStandardMaterial({ color: 0xe6cb94, roughness: 0.96 });
+    mats.lettuce = new THREE.MeshStandardMaterial({ map: lettuceTex, roughness: 0.78 });
+    mats.cabbage = new THREE.MeshStandardMaterial({ map: cabbageTex, roughness: 0.76 });
+    mats.tomatoMix = new THREE.MeshStandardMaterial({ map: tomatoMixTex, roughness: 0.42 });
+    mats.onionFeta = new THREE.MeshStandardMaterial({ map: onionFetaTex, roughness: 0.62 });
+    mats.tomatoSolid = new THREE.MeshStandardMaterial({ color: 0xd83828, roughness: 0.35 });
+    mats.cucumberSolid = new THREE.MeshStandardMaterial({ color: 0x7bc257, roughness: 0.45 });
+    mats.foil = new THREE.MeshStandardMaterial({ color: 0xd2d7db, bumpMap: foilBump, bumpScale: 0.012, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide });
+    mats.burner = new THREE.MeshStandardMaterial({ color: 0xff6b1c, emissive: 0xff450a, emissiveIntensity: 3.2, roughness: 0.4 });
+    mats.ledCool = new THREE.MeshStandardMaterial({ color: 0xe6fbff, emissive: 0xd6f4ff, emissiveIntensity: 2.2, roughness: 0.2 });
+    mats.bulbWarm = new THREE.MeshStandardMaterial({ color: 0xffe2a8, emissive: 0xffae4a, emissiveIntensity: 2.8, roughness: 0.25 });
+    mats.menuBoard = new THREE.MeshBasicMaterial({ map: menuTex, toneMapped: false });
+    mats.headerSign = new THREE.MeshBasicMaterial({ map: headerTex, toneMapped: false });
+    mats.streetView = new THREE.MeshBasicMaterial({ map: streetTex, toneMapped: false });
+    mats.posScreen = new THREE.MeshBasicMaterial({ map: posTex, toneMapped: false });
+    mats.glove = new THREE.MeshStandardMaterial({ color: 0x1d2024, roughness: 0.55 });
+    mats.sauceHerb = new THREE.MeshStandardMaterial({ color: 0xe8e8d3, roughness: 0.32 });
+    mats.sauceGarlic = new THREE.MeshStandardMaterial({ color: 0xf4ecd8, roughness: 0.3 });
+    mats.sauceSpicy = new THREE.MeshStandardMaterial({ color: 0xc22b1b, roughness: 0.35 });
+    mats.cuttingBoard = new THREE.MeshStandardMaterial({ color: 0xe7dfd1, roughness: 0.72 });
+    mats.paperBag = new THREE.MeshStandardMaterial({ color: 0xb98e62, roughness: 0.94 });
+
+    // Customer wardrobe palettes (authentic casual Berlin street wear — NO waiter aprons!)
+    mats.jackets = [
+      new THREE.MeshStandardMaterial({ color: 0x26323d, roughness: 0.88 }),
+      new THREE.MeshStandardMaterial({ color: 0x6f322a, roughness: 0.88 }),
+      new THREE.MeshStandardMaterial({ color: 0x3b4a36, roughness: 0.88 }),
+      new THREE.MeshStandardMaterial({ color: 0x2c2829, roughness: 0.82 }),
+      new THREE.MeshStandardMaterial({ color: 0x524563, roughness: 0.88 })
+    ];
+    mats.hoodies = [
+      new THREE.MeshStandardMaterial({ color: 0xc79238, roughness: 0.9 }),
+      new THREE.MeshStandardMaterial({ color: 0x5b6a75, roughness: 0.9 }),
+      new THREE.MeshStandardMaterial({ color: 0xd9d2c5, roughness: 0.9 }),
+      new THREE.MeshStandardMaterial({ color: 0x2f545c, roughness: 0.9 })
+    ];
+    mats.pants = [
+      new THREE.MeshStandardMaterial({ color: 0x222933, roughness: 0.9 }),
+      new THREE.MeshStandardMaterial({ color: 0x3d3832, roughness: 0.9 }),
+      new THREE.MeshStandardMaterial({ color: 0x252527, roughness: 0.9 }),
+      new THREE.MeshStandardMaterial({ color: 0x354659, roughness: 0.9 })
+    ];
+    mats.skins = [
+      new THREE.MeshStandardMaterial({ color: 0xe2b48d, roughness: 0.8 }),
+      new THREE.MeshStandardMaterial({ color: 0xc0825c, roughness: 0.8 }),
+      new THREE.MeshStandardMaterial({ color: 0xedd0b2, roughness: 0.8 }),
+      new THREE.MeshStandardMaterial({ color: 0x8f5b3f, roughness: 0.8 })
+    ];
+    mats.hairs = [
+      new THREE.MeshStandardMaterial({ color: 0x231a16, roughness: 0.88 }),
+      new THREE.MeshStandardMaterial({ color: 0x4d3422, roughness: 0.88 }),
+      new THREE.MeshStandardMaterial({ color: 0x161414, roughness: 0.88 }),
+      new THREE.MeshStandardMaterial({ color: 0x7d5d3d, roughness: 0.88 })
+    ];
+  }
+
+  // ---------- Geometry Builders ----------
+  function makeTriBreadGeometry(size = 0.24, thickness = 0.085) {
+    const s = new THREE.Shape();
+    s.moveTo(-size * 0.56, -size * 0.42);
+    s.quadraticCurveTo(0, -size * 0.62, size * 0.56, -size * 0.42);
+    s.quadraticCurveTo(size * 0.4, 0.08, 0.0, size * 0.5);
+    s.quadraticCurveTo(-size * 0.4, 0.08, -size * 0.56, -size * 0.42);
+    const g = new THREE.ExtrudeGeometry(s, { depth: thickness, bevelEnabled: true, bevelThickness: 0.022, bevelSize: 0.018, bevelSegments: 3 });
+    g.center();
+    g.rotateX(-Math.PI / 2);
+    return g;
+  }
+
+  function makeSpitGeometry(height = 0.78, bottomR = 0.14, topR = 0.25) {
+    const pts = [];
+    const steps = 20;
+    pts.push(new THREE.Vector2(0.01, 0));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const baseR = THREE.MathUtils.lerp(bottomR, topR, Math.pow(t, 0.78));
+      const wobble = Math.sin(t * Math.PI * 12) * 0.01 + (t > 0.88 ? -(t - 0.88) * 0.55 : 0);
+      pts.push(new THREE.Vector2(Math.max(0.04, baseR + wobble), t * height));
+    }
+    pts.push(new THREE.Vector2(0.02, height + 0.01));
+    const g = new THREE.LatheGeometry(pts, 28);
+    // Subtle organic asymmetry so rotation clearly reads as layered meat
+    const pos = g.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+      const r = Math.hypot(vx, vz);
+      if (r > 0.02) {
+        const ang = Math.atan2(vz, vx);
+        const mod = 1 + Math.sin(ang * 5 + vy * 18) * 0.045 + Math.cos(ang * 3 - vy * 11) * 0.03;
+        pos.setX(i, vx * mod);
+        pos.setZ(i, vz * mod);
+      }
+    }
+    g.computeVertexNormals();
+    return g;
+  }
+
+  function makeBottleGeometry() {
+    const pts = [
+      new THREE.Vector2(0.005, 0),
+      new THREE.Vector2(0.038, 0),
+      new THREE.Vector2(0.038, 0.145),
+      new THREE.Vector2(0.022, 0.175),
+      new THREE.Vector2(0.014, 0.19),
+      new THREE.Vector2(0.006, 0.225),
+      new THREE.Vector2(0.001, 0.228)
+    ];
+    return new THREE.LatheGeometry(pts, 18);
+  }
+
+  function makeLampShadeGeometry() {
+    const pts = [
+      new THREE.Vector2(0.04, 0.22),
+      new THREE.Vector2(0.06, 0.18),
+      new THREE.Vector2(0.14, 0.08),
+      new THREE.Vector2(0.21, 0),
+      new THREE.Vector2(0.2, 0),
+      new THREE.Vector2(0.13, 0.075),
+      new THREE.Vector2(0.04, 0.21)
+    ];
+    return new THREE.LatheGeometry(pts, 24);
+  }
+
+  // ---------- Scene Construction ----------
+  function addPendantLamp(x, z) {
+    rod(x, 3.08, z, 0.014, 0.94, 0.014, mats.black, scene, false, false);
+    const shade = addMesh(makeLampShadeGeometry(), mats.black, x, 2.40, z, 1, 1, 1, scene, false, false);
+    const inner = rod(x, 2.46, z, 0.16, 0.02, 0.16, mats.brass, scene, false, false);
+    inner.position.y = 2.58;
+    ball(x, 2.42, z, 0.075, 0.095, 0.075, mats.bulbWarm, scene, false, false);
+    const light = new THREE.PointLight(0xffcb85, 8.5, 6.2, 2);
+    light.position.set(x, 2.34, z);
+    light.userData.pendant = true;
+    scene.add(light);
+    return shade;
+  }
+
+  function buildRoom() {
+    // Floor & ceiling
+    const floor = addMesh(new THREE.PlaneGeometry(8.2, 7.6), mats.floor, 0, 0, -1.72, 1, 1, 1, scene, false, true);
+    floor.rotation.x = -Math.PI / 2;
+    box(0, 3.55, -1.72, 8.2, 0.14, 7.6, mats.ceiling, scene, false, false);
+
+    // Tiled backline wall & side walls
+    box(0, 1.78, 1.96, 8.0, 3.6, 0.18, mats.wallTile, scene, false, true);
+    box(-3.95, 1.78, -1.72, 0.18, 3.6, 7.5, mats.wallTile, scene, false, true);
+    box(3.95, 1.78, -1.72, 0.18, 3.6, 7.5, mats.wallTile, scene, false, true);
+
+    // Baseboard trim
+    box(0, 0.08, 1.86, 7.8, 0.16, 0.04, mats.steelDark);
+    box(-3.84, 0.08, -1.72, 0.04, 0.16, 7.3, mats.steelDark);
+    box(3.84, 0.08, -1.72, 0.04, 0.16, 7.3, mats.steelDark);
+
+    // Front storefront glass wall looking out at evening Berlin street
+    const streetBg = new THREE.Mesh(new THREE.PlaneGeometry(11, 5.2), mats.streetView);
+    streetBg.position.set(0, 2.0, -7.1);
+    scene.add(streetBg);
+
+    // Mullions & low brick/dark wall under window
+    box(0.85, 0.42, -5.35, 6.2, 0.84, 0.18, mats.black);
+    box(0.85, 3.22, -5.35, 6.2, 0.65, 0.18, mats.black);
+    box(-3.55, 1.78, -5.35, 0.82, 3.6, 0.18, mats.black);
+    // Entrance glass door frame (left side)
+    box(-2.85, 2.95, -5.35, 1.25, 1.15, 0.18, mats.black);
+    for (const mx of [-2.22, -0.45, 1.35, 3.15]) box(mx, 1.85, -5.35, 0.12, 2.2, 0.16, mats.black);
+    const frontGlass = new THREE.Mesh(new THREE.PlaneGeometry(7.0, 2.15), mats.glass);
+    frontGlass.position.set(0.55, 1.86, -5.32);
+    scene.add(frontGlass);
+    // Door handle bar
+    rod(-2.38, 1.15, -5.22, 0.025, 0.62, 0.025, mats.chrome);
+
+    // Floor anti-fatigue rubber kitchen mat behind front counter (classic Imbiss realism)
+    box(0, 0.012, 0.22, 4.8, 0.02, 0.72, mats.rubber, scene, false, true);
+
+    // Subtle glowing warm window frame accent
+    box(0.85, 2.86, -5.22, 5.2, 0.03, 0.03, mats.burner, scene, false, false);
+
+    // Hanging industrial pendant lights over the front counter
+    addPendantLamp(-2.15, -0.98);
+    addPendantLamp(-0.15, -0.98);
+    addPendantLamp(2.05, -0.98);
+
+    // Customer-side wall shelf + two bar stools (gives shop lived-in depth)
+    box(3.52, 1.05, -3.55, 0.52, 0.05, 1.95, mats.oak);
+    box(3.38, 0.99, -2.75, 0.04, 0.14, 0.04, mats.black);
+    box(3.38, 0.99, -4.35, 0.04, 0.14, 0.04, mats.black);
+    for (const sz of [-3.05, -4.05]) {
+      rod(3.15, 0.36, sz, 0.05, 0.72, 0.05, mats.black);
+      rod(3.15, 0.73, sz, 0.32, 0.06, 0.32, mats.oak);
+    }
+
+    // Wall-mounted napkin & chili dispenser near customer eat-in shelf
+    box(3.62, 1.15, -3.35, 0.12, 0.16, 0.14, mats.steel);
+    rod(3.62, 1.12, -3.75, 0.05, 0.11, 0.05, mats.sauceSpicy);
+
+    // Subtle blue evening street fill light from storefront
+    const streetLight = new THREE.DirectionalLight(0x6e94c8, 0.55);
+    streetLight.position.set(-1.5, 2.4, -6.5);
+    scene.add(streetLight);
+  }
+
+  function buildFrontCounter() {
+    // Main customer-facing body (z = -1.48 to -0.62)
+    box(0, 0.46, -1.05, 6.65, 0.92, 0.86, mats.counterFacade);
+    // Brushed stainless toe kick & brass trim facing customers
+    box(0, 0.06, -1.49, 6.65, 0.12, 0.04, mats.steelDark);
+    box(0, 0.90, -1.495, 6.68, 0.045, 0.03, mats.brass);
+    // Brushed stainless countertop overhang (top at y = 0.97)
+    box(0, 0.945, -1.05, 6.76, 0.05, 0.92, mats.steel);
+    // Subtle dark steel side end panels
+    box(-3.36, 0.485, -1.05, 0.05, 0.97, 0.92, mats.steelDark);
+    box(3.36, 0.485, -1.05, 0.05, 0.97, 0.92, mats.steelDark);
+
+    // --- 1. CHILLED SALAD BAR VITRINE ("SALATTHEKE") FACING CUSTOMER ---
+    const vitrineX = -0.15;
+    // Recessed chilled well housing
+    box(vitrineX, 0.99, -1.21, 2.02, 0.05, 0.48, mats.steelDark);
+    const pans = [
+      { x: -0.84, mat: mats.lettuce, garnish: "lettuce" },
+      { x: -0.38, mat: mats.cabbage, garnish: "cabbage" },
+      { x:  0.08, mat: mats.tomatoMix, garnish: "tomato" },
+      { x:  0.54, mat: mats.onionFeta, garnish: "onion" }
+    ];
+    pans.forEach((p) => {
+      const panGroup = new THREE.Group();
+      panGroup.position.set(p.x, 1.02, -1.21);
+      // Slight tilt toward customer (-Z) so customers see right into the pans!
+      panGroup.rotation.x = -0.14;
+      scene.add(panGroup);
+      // Stainless GN pan rim walls
+      box(0, 0.02, 0, 0.41, 0.04, 0.36, mats.steel, panGroup);
+      box(0, 0.035, 0, 0.37, 0.035, 0.32, mats.steelDark, panGroup);
+      // Mound of fresh shredded / sliced veg inside
+      const mound = ball(0, 0.045, 0, 0.36, 0.08, 0.30, p.mat, panGroup, false, true);
+      mound.scale.set(0.36, 0.09, 0.30);
+      // Extra chunky 3D details on top so it reads crisp up close
+      if (p.garnish === "tomato") {
+        for (let i = 0; i < 4; i++) {
+          const sl = rod(-0.1 + i * 0.065, 0.072, (i % 2 ? -0.05 : 0.05), 0.068, 0.012, 0.068, i % 2 ? mats.tomatoSolid : mats.cucumberSolid, panGroup, false, false);
+          sl.rotation.z = (i - 1.5) * 0.25;
+        }
+      }
+      // Small stainless serving tongs leaning on back edge
+      const tGrip = rod(0.11, 0.085, 0.13, 0.012, 0.16, 0.012, mats.chrome, panGroup, false, false);
+      tGrip.rotation.x = -0.65;
+    });
+
+    // Tempered glass sneeze-guard vitrine (sloped front + flat top shelf facing customer)
+    const frontPane = new THREE.Mesh(new THREE.PlaneGeometry(2.04, 0.44), mats.glass);
+    frontPane.position.set(vitrineX, 1.18, -1.40);
+    frontPane.rotation.x = 0.28;
+    scene.add(frontPane);
+    const topPane = new THREE.Mesh(new THREE.PlaneGeometry(2.04, 0.30), mats.glass);
+    topPane.position.set(vitrineX, 1.385, -1.19);
+    topPane.rotation.x = -Math.PI / 2;
+    scene.add(topPane);
+    for (const gx of [-1.17, 0.87]) {
+      const sidePane = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.42), mats.glass);
+      sidePane.position.set(gx, 1.17, -1.24);
+      sidePane.rotation.y = Math.PI / 2;
+      scene.add(sidePane);
+      // Chrome vertical support brackets
+      rod(gx, 1.18, -1.44, 0.022, 0.42, 0.022, mats.chrome);
+      rod(gx, 1.18, -1.03, 0.022, 0.42, 0.022, mats.chrome);
+      box(gx, 1.39, -1.23, 0.028, 0.022, 0.43, mats.chrome);
+    }
+    // Horizontal chrome front rail
+    box(vitrineX, 1.39, -1.34, 2.06, 0.022, 0.022, mats.chrome);
+    // Cool crisp LED strip tucked inside vitrine lighting the salads
+    box(vitrineX, 1.355, -1.12, 1.92, 0.018, 0.03, mats.ledCool, scene, false, false);
+    const saladLight = new THREE.PointLight(0xd9f6ff, 4.2, 2.8, 2);
+    saladLight.position.set(vitrineX, 1.30, -1.18);
+    scene.add(saladLight);
+
+    // --- 2. SAUCE SQUEEZE BOTTLES (Kräuter, Knoblauch, Scharf) ---
+    const caddyX = 1.10;
+    box(caddyX, 0.985, -1.08, 0.34, 0.03, 0.14, mats.steelDark);
+    const bottleGeo = makeBottleGeometry();
+    const sauceDefs = [
+      { ox: -0.10, mat: mats.sauceHerb, cap: 0x3b8f4c },
+      { ox:  0.00, mat: mats.sauceGarlic, cap: 0xe6e0d2 },
+      { ox:  0.10, mat: mats.sauceSpicy, cap: 0xc22b1b }
+    ];
+    sauceDefs.forEach((s) => {
+      const b = addMesh(bottleGeo, s.mat, caddyX + s.ox, 1.0, -1.08, 1, 1, 1, scene);
+      const ring = rod(caddyX + s.ox, 1.145, -1.08, 0.078, 0.02, 0.078, new THREE.MeshStandardMaterial({ color: s.cap, roughness: 0.4 }));
+      ring.castShadow = false;
+      return b;
+    });
+
+    // --- 3. PLAYER'S COUNTERTOP PREP BOARD & FOIL SHEET (facing customer!) ---
+    box(PREP_BOARD_POS.x, 0.982, PREP_BOARD_POS.z, 0.72, 0.024, 0.34, mats.cuttingBoard);
+    foilSheet = addMesh(new THREE.PlaneGeometry(0.38, 0.28), mats.foil, PREP_BOARD_POS.x, 0.996, PREP_BOARD_POS.z, 1, 1, 1, scene, false, true);
+    foilSheet.rotation.x = -Math.PI / 2;
+
+    // Animated stainless steel tongs (visible while scooping salad into bread)
+    animTongs = new THREE.Group();
+    animTongs.visible = false;
+    scene.add(animTongs);
+    box(-0.022, 0.08, 0, 0.012, 0.22, 0.022, mats.chrome, animTongs, false, false).rotation.z = 0.14;
+    box(0.022, 0.08, 0, 0.012, 0.22, 0.022, mats.chrome, animTongs, false, false).rotation.z = -0.14;
+    ball(0, -0.02, 0, 0.075, 0.04, 0.06, mats.lettuce, animTongs, false, false);
+
+    // Animated garlic sauce squeeze bottle (visible while drizzling & wrapping)
+    animBottle = new THREE.Group();
+    animBottle.visible = false;
+    scene.add(animBottle);
+    addMesh(bottleGeo, mats.sauceGarlic, 0, -0.12, 0, 1, 1, 1, animBottle, false, false);
+    rod(0, 0.02, 0, 0.078, 0.02, 0.078, new THREE.MeshStandardMaterial({ color: 0xe6e0d2, roughness: 0.4 }), animBottle, false, false);
+
+    // --- 4. FLADENBrot RACK & CONTACT GRILL (front counter left) ---
+    const breadX = stations.bread.x;
+    box(breadX - 0.38, 0.99, -1.08, 0.56, 0.04, 0.44, mats.oak);
+    const triGeo = makeTriBreadGeometry(0.24, 0.072);
+    for (let i = 0; i < 4; i++) {
+      const loaf = addMesh(triGeo, mats.bread, breadX - 0.42 + (i % 2) * 0.14, 1.05 + Math.floor(i / 2) * 0.085, -1.08 + (i % 2 ? -0.05 : 0.05), 1, 1, 1, scene);
+      loaf.rotation.y = (i - 1.5) * 0.28;
+    }
+
+    // Contact grill (Kontaktgrill) with hinged lid
+    const grillX = breadX + 0.30;
+    box(grillX, 1.04, -1.06, 0.44, 0.14, 0.38, mats.steelDark);
+    box(grillX, 1.115, -1.06, 0.38, 0.02, 0.31, mats.black);
+    // Grill ribbed lines on base plate
+    for (let r = -0.11; r <= 0.111; r += 0.044) {
+      box(grillX, 1.126, -1.06 + r, 0.35, 0.008, 0.014, mats.steelDark, scene, false, false);
+    }
+    // Red power LED indicator
+    box(grillX + 0.15, 1.04, -0.865, 0.03, 0.02, 0.01, mats.burner, scene, false, false);
+    grillLid = new THREE.Group();
+    grillLid.position.set(grillX, 1.12, -1.24);
+    scene.add(grillLid);
+    box(0, 0.035, 0.17, 0.42, 0.055, 0.35, mats.steel, grillLid);
+    box(0, 0.01, 0.17, 0.36, 0.015, 0.29, mats.black, grillLid);
+    // Bakelite handle
+    rod(0, 0.045, 0.42, 0.03, 0.32, 0.03, mats.black, grillLid).rotation.z = Math.PI / 2;
+    box(-0.14, 0.04, 0.36, 0.025, 0.03, 0.11, mats.steelDark, grillLid);
+    box(0.14, 0.04, 0.36, 0.025, 0.03, 0.11, mats.steelDark, grillLid);
+    grillLid.rotation.x = -0.78; // slightly open ready to toast
+
+    // --- 5. POS TILL & CASH DRAWER (front counter right, facing both sides) ---
+    const tillX = stations.till.x;
+    box(tillX, 1.03, -1.02, 0.46, 0.12, 0.44, mats.black);
+    tillDrawer = new THREE.Group();
+    tillDrawer.position.set(tillX, 1.03, -0.81);
+    scene.add(tillDrawer);
+    box(0, 0, 0, 0.42, 0.09, 0.34, mats.steelDark, tillDrawer);
+    box(0, 0, 0.175, 0.12, 0.02, 0.018, mats.chrome, tillDrawer);
+    // Monitor stand + player-facing POS screen
+    rod(tillX, 1.18, -1.04, 0.055, 0.22, 0.055, mats.black);
+    const mon = new THREE.Group();
+    mon.position.set(tillX, 1.32, -1.00);
+    mon.rotation.x = -0.28;
+    scene.add(mon);
+    box(0, 0, 0, 0.38, 0.28, 0.04, mats.black, mon);
+    const screenPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.24), mats.posScreen);
+    screenPlane.position.set(0, 0, 0.022);
+    mon.add(screenPlane);
+    // Small customer-facing price display facing -Z
+    box(tillX + 0.12, 1.24, -1.24, 0.16, 0.09, 0.05, mats.black);
+    // Brass coin tray facing customer
+    box(tillX - 0.36, 0.98, -1.16, 0.20, 0.02, 0.16, mats.brass);
+  }
+
+  function buildSpitAssembly(x, z, meatMat, scale = 1) {
+    const unit = new THREE.Group();
+    unit.position.set(x, COUNTER_TOP_Y, z);
+    scene.add(unit);
+
+    // Stainless base cabinet & grease drip tray
+    box(0, 0.055, 0, 0.72 * scale, 0.11, 0.60 * scale, mats.steel, unit);
+    box(0, 0.115, -0.04, 0.56 * scale, 0.03, 0.44 * scale, mats.steelDark, unit);
+    // Rear vertical reflector housing box
+    box(0, 0.68, 0.20, 0.68 * scale, 1.16, 0.24, mats.steel, unit);
+    // Side heat shield wings
+    for (const s of [-1, 1]) {
+      const wing = box(s * 0.31 * scale, 0.66, 0.02, 0.03, 1.08, 0.30, mats.steel, unit);
+      wing.rotation.y = s * -0.25;
+    }
+    // Glowing ceramic infrared gas burners facing the spit (-Z)
+    for (let i = 0; i < 4; i++) {
+      const by = 0.30 + i * 0.21;
+      const b = box(0, by, 0.075, 0.34 * scale, 0.13, 0.02, mats.burner, unit, false, false);
+      spitBurners.push(b);
+      // Horizontal wire safety grate over burner
+      box(0, by, 0.06, 0.36 * scale, 0.008, 0.008, mats.steelDark, unit, false, false);
+    }
+    // Top motor bridge arm
+    box(0, 1.24, 0.02, 0.42 * scale, 0.08, 0.48, mats.steel, unit);
+
+    // Rotating skewer + stacked meat cone
+    const rotor = new THREE.Group();
+    rotor.position.set(0, 0.16, -0.09);
+    unit.add(rotor);
+    rod(0, 0.54, 0, 0.022, 1.08, 0.022, mats.chrome, rotor);
+    rod(0, 0.08, 0, 0.22 * scale, 0.025, 0.22 * scale, mats.steel, rotor);
+    const meat = addMesh(makeSpitGeometry(0.76 * scale, 0.135 * scale, 0.245 * scale), meatMat, 0, 0.09, 0, 1, 1, 1, rotor);
+    meat.castShadow = true;
+    return rotor;
+  }
+
+  function buildBackline() {
+    // Back counter base spanning entire rear wall
+    box(0, 0.46, 1.50, 7.6, 0.92, 0.84, mats.steelDark);
+    box(0, 0.945, 1.50, 7.7, 0.05, 0.88, mats.steel);
+
+    // Dual Berlin Döner spits! Main Veal + secondary Chicken
+    vealSpit = buildSpitAssembly(stations.spit.x, 1.48, mats.veal, 1.02);
+    chickenSpit = buildSpitAssembly(0.78, 1.48, mats.chicken, 0.92);
+
+    // Warm fiery orange lights illuminating the spits & casting glow into shop
+    const grillLight = new THREE.PointLight(0xff7d30, 11.5, 4.8, 2);
+    grillLight.position.set(0.15, 1.65, 1.22);
+    scene.add(grillLight);
+
+    // Electric rotary Dönermesser resting at veal spit side
+    rotaryKnife = new THREE.Group();
+    rotaryKnife.position.set(stations.spit.x - 0.36, 1.42, 1.18);
+    scene.add(rotaryKnife);
+    const body = rod(0, 0.05, 0, 0.045, 0.22, 0.045, mats.black, rotaryKnife);
+    body.rotation.x = Math.PI / 2.2;
+    const blade = rod(0, -0.04, 0.11, 0.13, 0.008, 0.13, mats.chrome, rotaryKnife);
+    blade.rotation.x = Math.PI / 2;
+    blade.userData.isBlade = true;
+    box(0, -0.02, 0.11, 0.145, 0.015, 0.08, mats.steelDark, rotaryKnife);
+
+    // Stainless steel exhaust hood (Dunstabzugshaube) above both spits
+    box(0.18, 2.52, 1.54, 2.86, 0.38, 0.82, mats.steel);
+    box(0.18, 2.31, 1.15, 2.88, 0.08, 0.06, mats.steelDark);
+    // Grease baffle slats underneath
+    for (let x = -1.05; x <= 1.42; x += 0.26) {
+      box(x, 2.35, 1.54, 0.22, 0.03, 0.62, mats.steelDark);
+    }
+    // Overhead recessed hood lights
+    box(-0.45, 2.33, 1.25, 0.42, 0.02, 0.09, mats.bulbWarm, scene, false, false);
+    box(0.78, 2.33, 1.25, 0.42, 0.02, 0.09, mats.bulbWarm, scene, false, false);
+    // Cylindrical exhaust duct to ceiling
+    rod(0.18, 3.12, 1.62, 0.34, 0.90, 0.34, mats.steel);
+
+    // Backline left: takeaway bags, foil roll box & spices
+    for (let i = 0; i < 4; i++) {
+      box(-2.55 + i * 0.18, 1.09, 1.58, 0.15, 0.24, 0.11, mats.paperBag);
+    }
+    box(-1.62, 1.04, 1.48, 0.44, 0.14, 0.16, new THREE.MeshStandardMaterial({ color: 0xb03025, roughness: 0.5 }));
+    for (let i = 0; i < 3; i++) {
+      rod(-2.35 + i * 0.16, 1.06, 1.25, 0.065, 0.17, 0.065, [mats.sauceSpicy, mats.brass, mats.steel][i]);
+    }
+
+    // Backline right: tall illuminated glass-door beverage fridge (Ayran, Club-Mate, Uludağ, Cola)
+    const fx = 2.62, fz = 1.48;
+    box(fx, 1.14, fz + 0.06, 1.08, 2.28, 0.72, mats.steelDark);
+    box(fx, 1.14, fz - 0.02, 0.96, 2.02, 0.62, new THREE.MeshStandardMaterial({ color: 0xe6f0f2, roughness: 0.4, emissive: 0x263a42, emissiveIntensity: 0.35 }));
+    // Glowing top LED inside fridge
+    box(fx, 2.12, fz - 0.22, 0.88, 0.03, 0.04, mats.ledCool, scene, false, false);
+    const fridgeLight = new THREE.PointLight(0xcbeeff, 3.8, 2.6, 2);
+    fridgeLight.position.set(fx, 1.55, fz - 0.35);
+    scene.add(fridgeLight);
+
+    const drinkColors = [0x2675bd, 0xd8a82e, 0x35964e, 0xc22b23];
+    for (let shelf = 0; shelf < 4; shelf++) {
+      const sy = 0.45 + shelf * 0.44;
+      box(fx, sy, fz - 0.06, 0.92, 0.02, 0.54, mats.chrome, scene, false, false);
+      const dm = new THREE.MeshStandardMaterial({ color: drinkColors[shelf], roughness: 0.28, metalness: shelf === 0 ? 0.05 : 0.15 });
+      for (let c = 0; c < 6; c++) {
+        rod(fx - 0.35 + c * 0.14, sy + 0.11, fz - 0.16, 0.075, shelf === 0 ? 0.14 : 0.20, 0.075, dm, scene, false, false);
+        rod(fx - 0.35 + c * 0.14, sy + (shelf === 0 ? 0.185 : 0.215), fz - 0.16, 0.08, 0.015, 0.08, mats.chrome, scene, false, false);
+      }
+    }
+    const fDoor = new THREE.Mesh(new THREE.PlaneGeometry(0.98, 2.04), mats.glass);
+    fDoor.position.set(fx, 1.14, fz - 0.32);
+    scene.add(fDoor);
+    rod(fx - 0.42, 1.18, fz - 0.36, 0.025, 0.55, 0.025, mats.chrome);
+
+    // Backlit Header Sign above hood & Menu Board with SEK prices
+    box(0.18, 3.06, 1.84, 3.28, 0.64, 0.08, mats.black);
+    const header = new THREE.Mesh(new THREE.PlaneGeometry(3.16, 0.58), mats.headerSign);
+    header.position.set(0.18, 3.06, 1.79);
+    header.rotation.y = Math.PI; // Faces customers (-Z)!
+    scene.add(header);
+
+    box(-2.42, 2.26, 1.84, 1.98, 1.02, 0.08, mats.black);
+    const menu = new THREE.Mesh(new THREE.PlaneGeometry(1.90, 0.94), mats.menuBoard);
+    menu.position.set(-2.42, 2.26, 1.79);
+    menu.rotation.y = Math.PI; // Faces customers (-Z)!
+    scene.add(menu);
+  }
+
+  // ---------- Countertop Layered Kebab Assembly ----------
+  function buildPrepKebab() {
+    const root = new THREE.Group();
+    root.position.copy(PREP_BOARD_POS);
+    root.visible = false;
+    scene.add(root);
+
+    // Quartered toasted Fladenbrot (opened pocket)
+    const triGeo = makeTriBreadGeometry(0.25, 0.055);
+    const bottomHalf = addMesh(triGeo, mats.bread, 0, 0.028, 0.01, 1, 0.72, 1, root);
+    bottomHalf.rotation.x = 0.08;
+    const topFlap = addMesh(triGeo, mats.bread, 0, 0.085, -0.07, 0.96, 0.56, 0.92, root);
+    topFlap.rotation.x = -0.58; // Flipped open toward customer so filling is visible!
+    const crumb = addMesh(triGeo, mats.breadCrumb, 0, 0.052, 0, 0.88, 0.35, 0.88, root, false, false);
+    crumb.position.y = 0.05;
+
+    // 1. Hot shaved meat layer
+    const meatGroup = new THREE.Group();
+    root.add(meatGroup);
+    for (let i = 0; i < 14; i++) {
+      const strip = new THREE.Mesh(geo.box, mats.meatRibbon);
+      strip.position.set((Math.random() - 0.5) * 0.14, 0.068 + (i % 3) * 0.014, (Math.random() - 0.5) * 0.10);
+      strip.scale.set(0.06 + Math.random() * 0.05, 0.01, 0.022 + Math.random() * 0.015);
+      strip.rotation.set((Math.random() - 0.5) * 0.4, Math.random() * Math.PI, (Math.random() - 0.5) * 0.35);
+      strip.castShadow = true;
+      meatGroup.add(strip);
+    }
+    meatGroup.visible = false;
+
+    // 2. Fresh shredded salad layer (lettuce, red cabbage, tomato, cucumber, onion, feta)
+    const saladGroup = new THREE.Group();
+    root.add(saladGroup);
+    for (let i = 0; i < 8; i++) {
+      const m = ball((Math.random() - 0.5) * 0.14, 0.095 + (i % 2) * 0.012, (Math.random() - 0.5) * 0.09, 0.065, 0.025, 0.055, i % 2 ? mats.lettuce : mats.cabbage, saladGroup, false, false);
+      m.rotation.y = Math.random() * Math.PI;
+    }
+    for (let i = 0; i < 3; i++) {
+      const sl = rod(-0.05 + i * 0.05, 0.11, -0.02 + (i % 2) * 0.04, 0.055, 0.01, 0.055, i === 1 ? mats.cucumberSolid : mats.tomatoSolid, saladGroup, false, false);
+      sl.rotation.x = 0.25; sl.rotation.z = (i - 1) * 0.3;
+    }
+    saladGroup.visible = false;
+
+    // 3. Kräuter / Knoblauch sauce ribbons + folded foil wrap sleeve
+    const sauceGroup = new THREE.Group();
+    root.add(sauceGroup);
+    for (let r = 0; r < 2; r++) {
+      const pts = [];
+      for (let i = 0; i <= 8; i++) {
+        const t = i / 8;
+        pts.push(new THREE.Vector3(-0.08 + t * 0.16, 0.118 + Math.sin(t * Math.PI) * 0.012, Math.sin(t * Math.PI * 3 + r) * 0.032));
+      }
+      const curve = new THREE.CatmullRomCurve3(pts);
+      const ribbon = new THREE.Mesh(new THREE.TubeGeometry(curve, 18, 0.0085, 6, false), r === 0 ? mats.sauceGarlic : mats.sauceSpicy);
+      sauceGroup.add(ribbon);
+    }
+    sauceGroup.visible = false;
+
+    // Folded silver aluminum foil pocket wrapping the bottom half
+    const wrapGroup = new THREE.Group();
+    root.add(wrapGroup);
+    const sleeve = addMesh(new THREE.CylinderGeometry(0.118, 0.088, 0.16, 16, 1, false), mats.foil, 0, 0.068, 0.045, 1.15, 0.9, 0.65, wrapGroup);
+    sleeve.rotation.x = Math.PI / 2 - 0.12;
+    wrapGroup.visible = false;
+
+    root.userData = { meatGroup, saladGroup, sauceGroup, wrapGroup, topFlap };
+    return root;
+  }
+
+  // First-person held tools (gloved hand + stainless meat scoop + carried bread)
+  function buildViewModels() {
+    heldScoop = new THREE.Group();
+    heldScoop.position.set(0.32, -0.26, -0.58);
+    heldScoop.rotation.set(0.22, -0.24, -0.1);
+    camera.add(heldScoop);
+    // Gloved forearm/hand
+    box(0.06, -0.04, 0.18, 0.08, 0.07, 0.24, mats.glove, heldScoop, false, false);
+    // Stainless steel Döner scoop tray
+    box(0, 0, -0.05, 0.18, 0.016, 0.20, mats.steel, heldScoop, false, false);
+    box(-0.085, 0.025, -0.05, 0.014, 0.05, 0.20, mats.steel, heldScoop, false, false);
+    box(0.085, 0.025, -0.05, 0.014, 0.05, 0.20, mats.steel, heldScoop, false, false);
+    box(0, 0.025, 0.045, 0.18, 0.05, 0.014, mats.steel, heldScoop, false, false);
+    scoopMeatGroup = new THREE.Group();
+    for (let i = 0; i < 11; i++) {
+      const s = new THREE.Mesh(geo.box, mats.meatRibbon);
+      s.position.set((Math.random() - 0.5) * 0.12, 0.02 + (i % 3) * 0.015, -0.05 + (Math.random() - 0.5) * 0.11);
+      s.scale.set(0.05, 0.01, 0.024);
+      s.rotation.set(Math.random() * 0.5, Math.random() * Math.PI, Math.random() * 0.4);
+      scoopMeatGroup.add(s);
+    }
+    heldScoop.add(scoopMeatGroup);
+    scoopMeatGroup.visible = false;
+    heldScoop.visible = false;
+
+    // Gloved hand carrying warm Fladenbrot from grill to prep board
+    carriedBread = new THREE.Group();
+    carriedBread.position.set(0.30, -0.25, -0.56);
+    camera.add(carriedBread);
+    addMesh(makeTriBreadGeometry(0.22, 0.055), mats.bread, 0, 0.02, 0, 1, 1, 1, carriedBread, false, false);
+    box(0.06, -0.04, 0.16, 0.08, 0.07, 0.22, mats.glove, carriedBread, false, false);
+    carriedBread.visible = false;
+  }
+
+  // Diegetic pulsing objective marker (replaces giant prototype floating labels!)
+  function buildStationMarker() {
+    markerGroup = new THREE.Group();
+    scene.add(markerGroup);
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xf4b24f, side: THREE.DoubleSide, transparent: true, opacity: 0.85, depthWrite: false, toneMapped: false });
+    markerRing = new THREE.Mesh(geo.ring, ringMat);
+    markerRing.rotation.x = -Math.PI / 2;
+    markerGroup.add(markerRing);
+
+    const chevMat = new THREE.MeshBasicMaterial({ color: 0xf4b24f, transparent: true, opacity: 0.92, toneMapped: false });
+    markerChevron = new THREE.Mesh(geo.cone, chevMat);
+    markerChevron.scale.set(0.11, 0.14, 0.11);
+    markerChevron.rotation.x = Math.PI;
+    markerChevron.position.y = 0.26;
+    markerGroup.add(markerChevron);
+    markerGroup.visible = false;
+  }
+
+  // Upgraded casual Berlin street customers (NO waiter aprons!)
+  function createCustomer(index, isQueue = false) {
+    const root = new THREE.Group();
+    const jacket = mats.jackets[(index - 1) % mats.jackets.length];
+    const hoodie = mats.hoodies[(index - 1) % mats.hoodies.length];
+    const pants = mats.pants[(index - 1) % mats.pants.length];
+    const skin = mats.skins[(index - 1) % mats.skins.length];
+    const hair = mats.hairs[(index - 1) % mats.hairs.length];
+    const heightScale = 0.96 + ((index * 37) % 10) * 0.012;
+
+    // Legs & sneakers
+    const legs = [];
+    for (const s of [-1, 1]) {
+      const leg = new THREE.Group();
+      leg.position.set(s * 0.11, 0.82, 0);
+      rod(0, -0.39, 0, 0.16, 0.78, 0.17, pants, leg);
+      box(0, -0.78, 0.045, 0.13, 0.09, 0.26, mats.black, leg);
+      box(0, -0.82, 0.045, 0.135, 0.025, 0.265, mats.cuttingBoard, leg);
+      root.add(leg);
+      legs.push(leg);
+    }
+
+    // Layered torso (open casual jacket over hoodie)
+    const torso = new THREE.Group();
+    torso.position.set(0, 1.15, 0);
+    root.add(torso);
+    box(0, 0, 0, 0.44, 0.62, 0.26, hoodie, torso);
+    // Open jacket side panels
+    box(-0.14, 0, 0.02, 0.20, 0.60, 0.27, jacket, torso);
+    box(0.14, 0, 0.02, 0.20, 0.60, 0.27, jacket, torso);
+    // Shoulder cap softness
+    rod(0, 0.26, 0, 0.24, 0.46, 0.24, jacket, torso).rotation.z = Math.PI / 2;
+
+    // Arms
+    const arms = [];
+    for (const s of [-1, 1]) {
+      const arm = new THREE.Group();
+      arm.position.set(s * 0.27, 0.24, 0);
+      rod(0, -0.24, 0, 0.13, 0.50, 0.13, jacket, arm);
+      ball(0, -0.51, 0.01, 0.11, 0.11, 0.10, skin, arm);
+      torso.add(arm);
+      arms.push(arm);
+    }
+
+    // Neck & expressive head
+    rod(0, 0.36, 0, 0.12, 0.15, 0.12, skin, torso);
+    const head = new THREE.Group();
+    head.position.set(0, 0.56, 0.01);
+    torso.add(head);
+    ball(0, 0, 0, 0.28, 0.32, 0.28, skin, head);
+    // Nose & ears
+    ball(0, -0.02, 0.145, 0.045, 0.07, 0.055, skin, head);
+    ball(-0.14, 0, 0, 0.04, 0.07, 0.05, skin, head);
+    ball(0.14, 0, 0, 0.04, 0.07, 0.05, skin, head);
+    // Hair or beanie variation
+    if (index % 3 === 0) {
+      ball(0, 0.095, -0.01, 0.30, 0.20, 0.30, jacket, head);
+    } else {
+      ball(0, 0.10, -0.02, 0.30, 0.17, 0.29, hair, head);
+      box(0, 0.02, -0.09, 0.27, 0.16, 0.13, hair, head);
+    }
+    const eyes = [];
+    for (const ex of [-0.06, 0.06]) {
+      const e = ball(ex, 0.03, 0.13, 0.028, 0.032, 0.018, mats.black, head, false, false);
+      eyes.push(e);
+      // Eyebrows
+      box(ex, 0.065, 0.13, 0.045, 0.012, 0.012, hair, head, false, false);
+    }
+    const mouth = box(0, -0.075, 0.128, 0.075, 0.016, 0.014, new THREE.MeshStandardMaterial({ color: 0x703932, roughness: 0.7 }), head, false, false);
+
+    // Held kebab slot (appears after handover!)
+    const heldKebab = buildPrepKebabCopy();
+    heldKebab.position.set(0.12, -0.34, 0.22);
+    heldKebab.scale.setScalar(0.85);
+    heldKebab.visible = false;
+    arms[1].add(heldKebab);
+
+    root.scale.setScalar(heightScale);
+    const spot = isQueue ? QUEUE_SPOT : CUSTOMER_SPOT;
+    root.position.copy(spot);
+    root.rotation.y = isQueue ? -0.22 : 0;
+    scene.add(root);
+    return { root, torso, head, arms, legs, eyes, mouth, heldKebab, index, mood: 0, idleOffset: index * 1.9, walkPhase: 0, state: "idle" };
+  }
+
+  function buildPrepKebabCopy() {
+    const g = new THREE.Group();
+    const tri = makeTriBreadGeometry(0.22, 0.055);
+    const sleeve = addMesh(new THREE.CylinderGeometry(0.11, 0.08, 0.15, 14), mats.foil, 0, 0.04, 0.03, 1.1, 0.9, 0.65, g);
+    sleeve.rotation.x = Math.PI / 2 - 0.15;
+    addMesh(tri, mats.bread, 0, 0.05, -0.04, 0.92, 0.72, 0.85, g);
+    ball(0, 0.08, -0.04, 0.13, 0.05, 0.09, mats.veal, g);
+    ball(0, 0.10, -0.05, 0.11, 0.04, 0.08, mats.lettuce, g);
+    return g;
+  }
+
+  // Soft steam sprite texture (fixed: rises off the FRONT roasted face!)
+  function createSteam() {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 64;
+    const c = canvas.getContext("2d");
+    const g = c.createRadialGradient(32, 32, 2, 32, 32, 30);
+    g.addColorStop(0, "rgba(255,244,225,0.65)");
+    g.addColorStop(0.5, "rgba(255,235,205,0.22)");
+    g.addColorStop(1, "rgba(255,235,205,0)");
+    c.fillStyle = g; c.fillRect(0, 0, 64, 64);
+    const tex = new THREE.CanvasTexture(canvas);
+    for (let i = 0; i < 16; i++) {
+      const m = new THREE.SpriteMaterial({ map: tex, transparent: true, opacity: 0.16, depthWrite: false });
+      const sp = new THREE.Sprite(m);
+      sp.userData = {
+        phase: Math.random(),
+        ox: (Math.random() - 0.5) * 0.34,
+        spitX: i < 11 ? stations.spit.x : 0.78
+      };
+      scene.add(sp);
+      steamSprites.push(sp);
+    }
+  }
+
+  function createScene() {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x131719);
+    scene.fog = new THREE.Fog(0x131719, 10, 22);
+
+    buildEnvironmentMap();
+
+    // High-contrast warm/cool lighting instead of washed-out hemisphere light
+    const hemi = new THREE.HemisphereLight(0xd9e8ff, 0x3b2c20, 0.55);
+    scene.add(hemi);
+
+    const key = new THREE.DirectionalLight(0xffe0b2, 1.35);
+    key.position.set(-2.4, 4.6, 1.6);
+    key.castShadow = true;
+    key.shadow.mapSize.set(1024, 1024);
+    key.shadow.camera.left = -5.5; key.shadow.camera.right = 5.5;
+    key.shadow.camera.top = 5.5; key.shadow.camera.bottom = -5.5;
+    key.shadow.bias = -0.0006;
+    key.shadow.radius = 3;
+    scene.add(key);
+
+    createMaterials();
+    buildRoom();
+    buildFrontCounter();
+    buildBackline();
+    prepKebab = buildPrepKebab();
+    buildStationMarker();
+    createSteam();
+
+    camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.06, 40);
+    camera.rotation.order = "YXZ";
+    camera.position.set(player.x, player.y, player.z);
+    scene.add(camera);
+    buildViewModels();
+
+    activeCustomer = createCustomer(1, false);
+    queueCustomer = createCustomer(2, true);
+    clock = new THREE.Clock();
+  }
+
+  // ---------- Layered Procedural Web Audio ----------
+  async function enableAudio() {
+    if (!audio && (window.AudioContext || window.webkitAudioContext)) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audio = new AC();
+    }
+    if (!audio) return;
+    if (audio.state === "suspended") await audio.resume();
+    if (ambientStarted) return;
+    ambientStarted = true;
+
+    // Continuous filtered sizzle noise bed (scales dynamically with distance to spits!)
+    const len = audio.sampleRate * 2;
+    const buf = audio.createBuffer(1, len, audio.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (Math.random() > 0.996 ? 1.4 : 0.35);
+    const src = audio.createBufferSource();
+    src.buffer = buf; src.loop = true;
+    const bp = audio.createBiquadFilter();
+    bp.type = "bandpass"; bp.frequency.value = 3600; bp.Q.value = 0.85;
+    sizzleGain = audio.createGain();
+    sizzleGain.gain.value = 0.012;
+    src.connect(bp); bp.connect(sizzleGain); sizzleGain.connect(audio.destination);
+    src.start();
+
+    // Electric Dönermesser buzz (muted until actively shaving!)
+    slicerOsc = audio.createOscillator();
+    slicerOsc.type = "sawtooth"; slicerOsc.frequency.value = 115;
+    const lp = audio.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 620;
+    slicerGain = audio.createGain(); slicerGain.gain.value = 0;
+    slicerOsc.connect(lp); lp.connect(slicerGain); slicerGain.connect(audio.destination);
+    slicerOsc.start();
+  }
+
+  function playNoiseBurst(dur = 0.14, freq = 1800, q = 1.1, vol = 0.06) {
+    if (!audio) return;
+    const len = Math.floor(audio.sampleRate * dur);
+    const buf = audio.createBuffer(1, len, audio.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.42));
+    const src = audio.createBufferSource(); src.buffer = buf;
+    const f = audio.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = freq; f.Q.value = q;
+    const g = audio.createGain(); g.gain.value = vol;
+    src.connect(f); f.connect(g); g.connect(audio.destination);
+    src.start();
+  }
+
+  function playTone(freq, dur = 0.12, type = "triangle", vol = 0.05) {
+    if (!audio) return;
+    const now = audio.currentTime;
+    const osc = audio.createOscillator(), g = audio.createGain();
+    osc.type = type; osc.frequency.setValueAtTime(freq, now);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(vol, now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    osc.connect(g); g.connect(audio.destination);
+    osc.start(now); osc.stop(now + dur + 0.02);
+  }
+
+  function playSfx(kind) {
+    if (kind === "order") { playTone(440, 0.09); setTimeout(() => playTone(587, 0.12), 75); }
+    else if (kind === "toast") { playNoiseBurst(0.28, 2800, 0.8, 0.065); playTone(210, 0.08, "sine", 0.04); }
+    else if (kind === "meatTip") { playNoiseBurst(0.22, 3200, 1.0, 0.06); }
+    else if (kind === "tongs") { playTone(860, 0.06, "triangle", 0.035); playNoiseBurst(0.14, 2100, 1.4, 0.045); }
+    else if (kind === "wrap") { playNoiseBurst(0.26, 4800, 0.65, 0.055); setTimeout(() => playNoiseBurst(0.18, 5600, 0.7, 0.045), 110); }
+    else if (kind === "serve") { playTone(523, 0.09); setTimeout(() => playTone(659, 0.12), 80); setTimeout(() => playTone(784, 0.18), 160); }
+    else if (kind === "cash") {
+      playNoiseBurst(0.09, 3200, 2.2, 0.05);
+      playTone(1046, 0.22, "sine", 0.065);
+      setTimeout(() => playTone(1396, 0.28, "sine", 0.05), 85);
+    }
+  }
+
+  // ---------- Particles & Ribbons (fixed transparent fade + realistic scale!) ----------
+  function spawnBurst(pos, color = 0xf4b659, count = 10, size = 0.025) {
+    for (let i = 0; i < count; i++) {
+      const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 1, toneMapped: false });
+      const p = new THREE.Mesh(geo.sphere, mat);
+      p.position.copy(pos);
+      p.scale.setScalar(size * (0.65 + Math.random() * 0.9));
+      p.userData = {
+        vel: new THREE.Vector3((Math.random() - 0.5) * 1.1, 0.6 + Math.random() * 1.1, (Math.random() - 0.5) * 1.1),
+        life: 0.35 + Math.random() * 0.35,
+        maxLife: 0.7
+      };
+      scene.add(p);
+      particles.push(p);
+    }
+  }
+
+  function spawnMeatRibbon() {
+    const r = new THREE.Mesh(geo.box, mats.meatRibbon);
+    r.position.set(
+      stations.spit.x + (Math.random() - 0.5) * 0.18,
+      1.35 + Math.random() * 0.32,
+      1.20 - Math.random() * 0.08
+    );
+    r.scale.set(0.048, 0.008, 0.022);
+    r.userData = {
+      vel: new THREE.Vector3((Math.random() - 0.5) * 0.35, -0.35 - Math.random() * 0.3, -0.25 - Math.random() * 0.2),
+      rot: new THREE.Vector3(Math.random() * 8, Math.random() * 8, Math.random() * 8),
+      life: 0.52
+    };
+    scene.add(r);
+    fallingRibbons.push(r);
+  }
+
+  // ---------- Gameplay Flow ----------
+  function say(text, dur = 2.4) {
+    message = text;
+    messageUntil = performance.now() + dur * 1000;
+  }
+
+  function resetOrder() {
+    orderActive = false; orderLeft = ORDER_DURATION;
+    breadReady = false; meatShaved = false; meatPlaced = false;
+    saladPlaced = false; sauceWrapped = false; kebabServed = false;
+    paymentDue = false; sliceProgress = 0;
+    if (prepKebab) {
+      prepKebab.visible = false;
+      prepKebab.userData.meatGroup.visible = false;
+      prepKebab.userData.saladGroup.visible = false;
+      prepKebab.userData.sauceGroup.visible = false;
+      prepKebab.userData.wrapGroup.visible = false;
+      prepKebab.userData.topFlap.rotation.x = -0.58;
+    }
+    if (heldScoop) heldScoop.visible = false;
+    if (scoopMeatGroup) scoopMeatGroup.visible = false;
+    if (carriedBread) carriedBread.visible = false;
+    if (animTongs) animTongs.visible = false;
+    if (animBottle) animBottle.visible = false;
+    tongsAnim = null; bottleAnim = null;
+    if (foilSheet) foilSheet.visible = true;
+  }
+
+  function currentTask() {
+    if (!orderActive) {
+      if (served >= ORDER_GOAL || customerTransition) return null;
+      return { type: "customer", ...stations.customer, action: "Take the order" };
+    }
+    if (!breadReady) return { type: "bread", ...stations.bread, action: "Toast & place Fladenbrot" };
+    if (!meatShaved) return { type: "spit", ...stations.spit, action: "Hold E / Click to shave meat" };
+    if (!meatPlaced) return { type: "tipMeat", ...stations.salad, action: "Tip hot meat into bread" };
+    if (!saladPlaced) return { type: "addSalad", ...stations.salad, action: "Scoop salad with tongs" };
+    if (!sauceWrapped) return { type: "wrap", ...stations.salad, action: "Sauce & wrap in foil" };
+    if (!kebabServed) return { type: "serve", ...stations.customer, action: "Slide Döner to customer" };
+    if (paymentDue) return { type: "till", ...stations.till, action: `Collect ${PRICE_KR} kr + tip` };
+    return null;
+  }
+
+  function distTo(st) { return Math.hypot(player.x - st.x, player.z - st.z); }
+  function inReach(st) { return st && distTo(st) <= (st.type === "spit" ? 1.85 : 1.75); }
+
+  function collectOrder() {
+    orderActive = true; orderLeft = ORDER_DURATION;
+    customerMood = 0.5; customerNod = 0.9;
+    const quotes = ["Einmal Döner Kebab, bitte!", "One Döner Kebab, fresh!", "Hallo! One classic Döner please."];
+    orderQuote = quotes[(customerNumber - 1) % quotes.length];
+    quoteUntil = performance.now() + 2800;
+    playSfx("order");
+    say("Toast a Fladenbrot on the left contact grill.");
+  }
+
+  function pickupBread() {
+    breadReady = true;
+    grillAnim = 1.0; // snap contact grill lid down & puff steam
+    toastFlash = 1.0;
+    playSfx("toast");
+    spawnBurst(new THREE.Vector3(stations.bread.x + 0.30, 1.18, -1.04), 0xf6ebd5, 10, 0.03);
+    // Lay open Fladenbrot directly on the customer-facing prep board!
+    prepKebab.visible = true;
+    prepKebab.scale.setScalar(0.88);
+    say("Turn around and shave hot veal meat from the spit!");
+  }
+
+  function tipMeatInBread() {
+    meatPlaced = true;
+    prepKebab.userData.meatGroup.visible = true;
+    if (heldScoop) heldScoop.visible = false;
+    playSfx("meatTip");
+    spawnBurst(new THREE.Vector3(PREP_BOARD_POS.x, 1.12, PREP_BOARD_POS.z), 0xe6a164, 12, 0.018);
+    say("Hot meat in the pocket! Scoop fresh salad from the vitrine.");
+  }
+
+  function scoopSalad() {
+    saladPlaced = true;
+    // Brief stainless tongs dip animation
+    tongsAnim = { t: 0 };
+    prepKebab.userData.saladGroup.visible = true;
+    playSfx("tongs");
+    spawnBurst(new THREE.Vector3(PREP_BOARD_POS.x, 1.14, PREP_BOARD_POS.z), 0x76cf62, 10, 0.016);
+    say("Fresh greens added. Drizzle garlic-herb sauce & wrap!");
+  }
+
+  function sauceAndWrap() {
+    sauceWrapped = true;
+    bottleAnim = { t: 0 };
+    prepKebab.userData.sauceGroup.visible = true;
+    prepKebab.userData.wrapGroup.visible = true;
+    prepKebab.userData.topFlap.rotation.x = -0.25;
+    if (foilSheet) foilSheet.visible = false;
+    playSfx("wrap");
+    spawnBurst(new THREE.Vector3(PREP_BOARD_POS.x, 1.14, PREP_BOARD_POS.z), 0xe8edf2, 10, 0.018);
+    say("Wrapped and ready! Slide it across to the customer.");
+  }
+
+  function beginHandover() {
+    kebabServed = true; paymentDue = true;
+    customerMood = 1; customerNod = 1.1;
+    orderQuote = "Danke! Looks amazing!";
+    quoteUntil = performance.now() + 2600;
+    const from = PREP_BOARD_POS.clone().add(new THREE.Vector3(0, 0.04, 0));
+    const to = new THREE.Vector3(0.08, 1.32, -1.62);
+    const wrapped = buildPrepKebabCopy();
+    wrapped.position.copy(from);
+    scene.add(wrapped);
+    prepKebab.visible = false;
+    handover = { object: wrapped, from, to, progress: 0 };
+    playSfx("serve");
+    spawnBurst(new THREE.Vector3(0, 1.36, -1.36), 0x6ac99a, 12, 0.02);
+    say("Served! Collect payment at the Kasse on the right.");
+  }
+
+  function nextCustomer() {
+    if (activeCustomer) {
+      activeCustomer.heldKebab.visible = true;
+      activeCustomer.state = "leaving";
+      const nextIdx = customerNumber + 1;
+      let incoming = queueCustomer;
+      if (incoming) {
+        incoming.state = "entering";
+        queueCustomer = (nextIdx < ORDER_GOAL) ? createCustomer(nextIdx + 1, true) : null;
+        if (queueCustomer) {
+          queueCustomer.root.position.set(DOOR_POS.x, 0, DOOR_POS.z);
+          queueCustomer.state = "toQueue";
+        }
+      } else {
+        incoming = createCustomer(nextIdx, false);
+        incoming.root.position.set(DOOR_POS.x, 0, DOOR_POS.z);
+      }
+      customerTransition = { leaving: activeCustomer, incoming, progress: 0 };
+      activeCustomer = incoming;
+      customerNumber = nextIdx;
+    }
+    customerMood = 0;
+  }
+
+  function collectPayment() {
+    const tip = Math.max(0, Math.round(orderLeft * 0.4));
+    const amount = PRICE_KR + tip;
+    earnings += amount; served += 1; streak += 1;
+    tillOpen = 1.0;
+    floatingCash = { text: `+${amount} kr`, until: performance.now() + 1400 };
+    spawnBurst(new THREE.Vector3(stations.till.x, 1.24, -0.92), 0xf5be58, 16, 0.022);
+    playSfx("cash");
+    resetOrder();
+    if (served >= ORDER_GOAL) {
+      finishGame(true, "All evening orders served fresh. Feierabend!");
+    } else {
+      say(`Paid ${amount} kr! Next customer walking up to the counter.`);
+      nextCustomer();
+    }
+  }
+
+  function interact() {
+    if (screen !== "playing") return;
+    const t = currentTask();
+    if (!t || !inReach(t)) return;
+    if (t.type === "customer") collectOrder();
+    else if (t.type === "bread") pickupBread();
+    else if (t.type === "tipMeat") tipMeatInBread();
+    else if (t.type === "addSalad") scoopSalad();
+    else if (t.type === "wrap") sauceAndWrap();
+    else if (t.type === "serve") beginHandover();
+    else if (t.type === "till") collectPayment();
+  }
+
+  function requestPointerLock() {
+    const canvas = renderer && renderer.domElement;
+    if (!canvas || !canvas.requestPointerLock || document.pointerLockElement === canvas) return;
+    const res = canvas.requestPointerLock();
+    if (res && typeof res.catch === "function") {
+      res.catch(() => say("Click & drag to look around, or press E to interact."));
+    }
+  }
+
+  function beginShift() {
+    if (bootError) return;
+    screen = "playing";
+    served = 0; earnings = 0; streak = 0; shiftLeft = SHIFT_DURATION; customerNumber = 1;
+    Object.assign(player, PLAYER_START); player.bob = 0;
+    orderQuote = ""; quoteUntil = 0; floatingCash = null;
+    if (handover) { scene.remove(handover.object); handover = null; }
+    for (const r of fallingRibbons) scene.remove(r);
+    fallingRibbons.length = 0;
+    for (const p of particles) { scene.remove(p); p.material.dispose(); }
+    particles.length = 0;
+    resetOrder();
+    customerMood = 0; customerNod = 0;
+    if (activeCustomer) scene.remove(activeCustomer.root);
+    if (queueCustomer) scene.remove(queueCustomer.root);
+    if (customerTransition) {
+      scene.remove(customerTransition.leaving.root);
+      customerTransition = null;
+    }
+    activeCustomer = createCustomer(1, false);
+    queueCustomer = createCustomer(2, true);
+    say("Customer waiting at the glass! Press E to take their order.");
+    enableAudio();
+    playTone(520, 0.12);
+    requestPointerLock();
+  }
+
+  function pauseGame() {
+    if (screen === "playing") {
+      screen = "paused";
+      for (const k of Object.keys(keys)) keys[k] = false;
+      pointerDownHolding = false;
+      if (slicerGain && audio) slicerGain.gain.setTargetAtTime(0, audio.currentTime, 0.05);
+      if (document.exitPointerLock && document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+    } else if (screen === "paused") {
+      screen = "playing";
+      requestPointerLock();
+    }
+  }
+
+  function returnToTitle() {
+    screen = "title";
+    served = 0; earnings = 0; streak = 0; shiftLeft = SHIFT_DURATION; customerNumber = 1;
+    Object.assign(player, PLAYER_START); player.bob = 0;
+    for (const k of Object.keys(keys)) keys[k] = false;
+    pointerDownHolding = false;
+    dragLook = false;
+    orderQuote = ""; quoteUntil = 0; message = ""; messageUntil = 0; floatingCash = null;
+    resetOrder();
+    customerMood = 0; customerNod = 0;
+    if (handover) { scene.remove(handover.object); handover = null; }
+    for (const r of fallingRibbons) scene.remove(r);
+    fallingRibbons.length = 0;
+    for (const p of particles) { scene.remove(p); p.material.dispose(); }
+    particles.length = 0;
+    if (activeCustomer) scene.remove(activeCustomer.root);
+    if (queueCustomer) scene.remove(queueCustomer.root);
+    if (customerTransition) {
+      scene.remove(customerTransition.leaving.root);
+      customerTransition = null;
+    }
+    activeCustomer = createCustomer(1, false);
+    queueCustomer = createCustomer(2, true);
+    if (slicerGain && audio) slicerGain.gain.setTargetAtTime(0, audio.currentTime, 0.05);
+    if (document.exitPointerLock && document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+  }
+
+  function finishGame(success, reason) {
+    if (screen !== "playing") return;
+    screen = "over"; won = success; message = reason;
+    for (const k of Object.keys(keys)) keys[k] = false;
+    pointerDownHolding = false;
+    if (document.exitPointerLock && document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+    if (success) playSfx("serve"); else playTone(145, 0.36, "sawtooth", 0.04);
+  }
+
+  // ---------- Simulation Update ----------
+  function movePlayer(dt) {
+    let f = 0, s = 0;
+    if (keys.KeyW || keys.ArrowUp) f += 1;
+    if (keys.KeyS || keys.ArrowDown) f -= 1;
+    if (keys.KeyD || keys.ArrowRight) s += 1;
+    if (keys.KeyA || keys.ArrowLeft) s -= 1;
+    const len = Math.hypot(f, s);
+    if (!len) { player.bob *= 0.85; return; }
+    f /= len; s /= len;
+    const speed = (keys.ShiftLeft || keys.ShiftRight) ? 3.8 : 2.6;
+    const fx = Math.sin(player.yaw), fz = -Math.cos(player.yaw);
+    const rx = Math.cos(player.yaw), rz = Math.sin(player.yaw);
+    player.x = THREE.MathUtils.clamp(player.x + (fx * f + rx * s) * speed * dt, -2.85, 2.85);
+    player.z = THREE.MathUtils.clamp(player.z + (fz * f + rz * s) * speed * dt, -0.28, 0.76);
+    player.bob = Math.min(1, player.bob + dt * 5);
+  }
+
+  function updateCharacters(dt) {
+    const list = [activeCustomer, queueCustomer, customerTransition && customerTransition.leaving].filter(Boolean);
+    for (const c of list) {
+      const t = elapsed * 2.1 + c.idleOffset;
+      const walking = c.state === "leaving" || c.state === "entering" || c.state === "toQueue";
+      if (walking) {
+        c.walkPhase += dt * 9.5;
+        c.legs[0].rotation.x = Math.sin(c.walkPhase) * 0.42;
+        c.legs[1].rotation.x = -Math.sin(c.walkPhase) * 0.42;
+        c.root.position.y = Math.abs(Math.sin(c.walkPhase)) * 0.032;
+      } else {
+        c.legs[0].rotation.x = THREE.MathUtils.lerp(c.legs[0].rotation.x, 0, dt * 8);
+        c.legs[1].rotation.x = THREE.MathUtils.lerp(c.legs[1].rotation.x, 0, dt * 8);
+        c.root.position.y = Math.sin(t) * 0.01;
+      }
+      c.head.rotation.y = Math.sin(t * 0.52) * 0.05;
+      const blink = Math.sin(elapsed * 1.4 + c.idleOffset * 3.7) > 0.985 ? 0.12 : 1;
+      for (const e of c.eyes) e.scale.y = blink * 0.032;
+      const mood = c === activeCustomer ? customerMood : c.mood;
+      c.mouth.scale.x = THREE.MathUtils.lerp(c.mouth.scale.x, mood > 0.5 ? 0.095 : 0.068, dt * 4);
+      if (c.heldKebab.visible) {
+        c.arms[1].rotation.x = -0.58;
+      } else {
+        c.arms[1].rotation.x = THREE.MathUtils.lerp(c.arms[1].rotation.x, 0, dt * 5);
+      }
+      if (c.state === "toQueue") {
+        c.root.position.lerp(QUEUE_SPOT, Math.min(1, dt * 1.4));
+        if (c.root.position.distanceTo(QUEUE_SPOT) < 0.08) {
+          c.state = "idle";
+          c.root.rotation.y = -0.22;
+        }
+      }
+    }
+    if (customerTransition) {
+      customerTransition.progress = Math.min(1, customerTransition.progress + dt / 1.9);
+      const lv = customerTransition.leaving;
+      lv.root.rotation.y = THREE.MathUtils.lerp(lv.root.rotation.y, -Math.PI * 0.65, dt * 5);
+      lv.root.position.lerp(DOOR_POS, dt * 1.4);
+      const inc = customerTransition.incoming;
+      inc.root.position.lerp(CUSTOMER_SPOT, dt * 2.2);
+      inc.root.rotation.y = THREE.MathUtils.lerp(inc.root.rotation.y, 0, dt * 3.5);
+      if (customerTransition.progress >= 1) {
+        scene.remove(lv.root);
+        inc.state = "idle";
+        inc.root.position.copy(CUSTOMER_SPOT);
+        inc.root.rotation.y = 0;
+        customerTransition = null;
+      }
+    }
+    if (customerNod > 0 && activeCustomer) {
+      customerNod = Math.max(0, customerNod - dt);
+      activeCustomer.head.rotation.x = Math.sin((1.1 - customerNod) * 14) * 0.14 * customerNod;
+    }
+  }
+
+  function updateEffects(dt) {
+    // Rotate both Döner spits steadily
+    if (vealSpit) vealSpit.rotation.y += dt * 0.42;
+    if (chickenSpit) chickenSpit.rotation.y -= dt * 0.36;
+
+    // Subtle pulsing infrared burner glow
+    spitBurners.forEach((b, i) => {
+      b.material.emissiveIntensity = 3.0 + Math.sin(elapsed * 4.5 + i) * 0.25;
+    });
+
+    // Contact grill closing animation after grabbing bread
+    if (grillLid) {
+      if (grillAnim > 0) grillAnim = Math.max(0, grillAnim - dt * 1.4);
+      const targetAngle = grillAnim > 0.4 ? -0.02 : -0.78;
+      grillLid.rotation.x = THREE.MathUtils.lerp(grillLid.rotation.x, targetAngle, dt * 9);
+    }
+
+    // Cash drawer slide out
+    if (tillDrawer) {
+      if (tillOpen > 0) tillOpen = Math.max(0, tillOpen - dt * 0.7);
+      tillDrawer.position.z = THREE.MathUtils.lerp(tillDrawer.position.z, tillOpen > 0.2 ? -0.58 : -0.81, dt * 10);
+    }
+
+    // Rising steam from FRONT roasted side of the spits
+    for (const sp of steamSprites) {
+      sp.userData.phase = (sp.userData.phase + dt * 0.48) % 1;
+      const p = sp.userData.phase;
+      sp.position.set(
+        sp.userData.spitX + sp.userData.ox + Math.sin(elapsed * 1.7 + p * 7) * 0.05,
+        1.28 + p * 0.92,
+        1.19 + Math.cos(elapsed * 1.2 + p * 4) * 0.03
+      );
+      sp.material.opacity = Math.sin(p * Math.PI) * 0.14;
+      sp.scale.setScalar(0.16 + p * 0.28);
+    }
+
+    // Falling carved meat ribbons
+    for (let i = fallingRibbons.length - 1; i >= 0; i--) {
+      const r = fallingRibbons[i];
+      r.userData.life -= dt;
+      if (r.userData.life <= 0) { scene.remove(r); fallingRibbons.splice(i, 1); continue; }
+      r.position.addScaledVector(r.userData.vel, dt);
+      r.userData.vel.y -= 2.4 * dt;
+      r.rotation.x += r.userData.rot.x * dt;
+      r.rotation.y += r.userData.rot.y * dt;
+      r.rotation.z += r.userData.rot.z * dt;
+    }
+
+    // Properly fading tiny particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.userData.life -= dt;
+      if (p.userData.life <= 0) { scene.remove(p); p.material.dispose(); particles.splice(i, 1); continue; }
+      p.position.addScaledVector(p.userData.vel, dt);
+      p.userData.vel.y -= 2.1 * dt;
+      p.material.opacity = Math.max(0, p.userData.life / p.userData.maxLife);
+    }
+
+    // Handover slide across the glass counter shelf
+    if (handover) {
+      handover.progress = Math.min(1, handover.progress + dt / 0.65);
+      const p = handover.progress, ease = p * p * (3 - 2 * p);
+      handover.object.position.lerpVectors(handover.from, handover.to, ease);
+      handover.object.position.y += Math.sin(p * Math.PI) * 0.36;
+      handover.object.rotation.y = ease * Math.PI;
+      if (p >= 1) { scene.remove(handover.object); handover = null; }
+    }
+
+    // Tongs dip from chilled salad pan into open Fladenbrot pocket
+    if (tongsAnim && animTongs) {
+      tongsAnim.t += dt * 1.9;
+      const p = Math.min(1, tongsAnim.t);
+      const ease = p * p * (3 - 2 * p);
+      animTongs.visible = p < 1;
+      animTongs.position.set(
+        THREE.MathUtils.lerp(-0.62, PREP_BOARD_POS.x, ease),
+        1.14 + Math.sin(p * Math.PI) * 0.24,
+        THREE.MathUtils.lerp(-1.18, PREP_BOARD_POS.z, ease)
+      );
+      animTongs.rotation.set(0.35 * Math.sin(p * Math.PI), 0, -0.45 * Math.sin(p * Math.PI));
+      if (p >= 1) { animTongs.visible = false; tongsAnim = null; }
+    }
+    // Sauce squeeze bottle tilting & sweeping over the pocket
+    if (bottleAnim && animBottle) {
+      bottleAnim.t += dt * 1.8;
+      const p = Math.min(1, bottleAnim.t);
+      animBottle.visible = p < 1;
+      animBottle.position.set(
+        PREP_BOARD_POS.x - 0.09 + p * 0.18,
+        1.28 + Math.sin(p * Math.PI) * 0.06,
+        PREP_BOARD_POS.z + Math.sin(p * Math.PI * 3) * 0.03
+      );
+      animBottle.rotation.z = Math.PI - 0.35;
+      if (p >= 1) { animBottle.visible = false; bottleAnim = null; }
+    }
+
+    // Spin rotary Dönermesser blade disk rapidly while shaving
+    if (rotaryKnife && knifeSpin > 0.01) {
+      rotaryKnife.traverse((ch) => {
+        if (ch.userData && ch.userData.isBlade) ch.rotation.y += dt * 28 * knifeSpin;
+      });
+    }
+
+    // Diegetic amber marker over active station
+    const cur = screen === "playing" ? currentTask() : null;
+    if (cur) {
+      markerGroup.visible = true;
+      markerGroup.position.set(cur.x, cur.y, cur.z);
+      markerChevron.position.y = 0.16 + Math.sin(elapsed * 5) * 0.045;
+      markerChevron.rotation.y = elapsed * 2;
+      const pulse = 1 + Math.sin(elapsed * 5) * 0.12;
+      markerRing.scale.setScalar(pulse);
+    } else {
+      markerGroup.visible = false;
+    }
+
+    // Smooth scale pop on placed prep kebab
+    if (prepKebab && prepKebab.visible) {
+      const s = THREE.MathUtils.lerp(prepKebab.scale.x, 1.0, dt * 8);
+      prepKebab.scale.setScalar(s);
+    }
+
+    // Proximity-based grill sizzle audio
+    if (sizzleGain && audio) {
+      const d = Math.hypot(player.x - stations.spit.x, player.z - 1.48);
+      const vol = THREE.MathUtils.clamp(0.036 - d * 0.011, 0.008, 0.032);
+      sizzleGain.gain.setTargetAtTime(screen === "playing" ? vol : 0.005, audio.currentTime, 0.12);
+    }
+  }
+
+  function update(dt) {
+    elapsed += dt;
+    if (screen !== "playing") {
+      updateCharacters(dt);
+      updateEffects(dt);
+      return;
+    }
+
+    shiftLeft -= dt;
+    if (shiftLeft <= 0) {
+      shiftLeft = 0; finishGame(false, "Closing time! The late shift ended before all orders went out."); return;
+    }
+
+    movePlayer(dt);
+    target = currentTask();
+
+    // Active meat shaving mechanic (hold E or Left Mouse Button near veal spit!)
+    const holdingShave = (keys.KeyE || pointerDownHolding) && target && target.type === "spit" && inReach(target);
+    if (holdingShave) {
+      sliceProgress = Math.min(1, sliceProgress + dt / 1.45);
+      knifeSpin = 1;
+      if (rotaryKnife) {
+        rotaryKnife.position.set(
+          stations.spit.x + Math.sin(elapsed * 9) * 0.07,
+          1.72 - sliceProgress * 0.36 + Math.sin(elapsed * 22) * 0.04,
+          1.12
+        );
+        rotaryKnife.rotation.z = -0.25 + Math.sin(elapsed * 18) * 0.14;
+      }
+      if (elapsed - lastRibbonTime > 0.09) {
+        spawnMeatRibbon();
+        lastRibbonTime = elapsed;
+      }
+      if (elapsed - lastShaveSound > 0.22) {
+        playNoiseBurst(0.09, 4200, 0.9, 0.032);
+        lastShaveSound = elapsed;
+      }
+      if (heldScoop) {
+        heldScoop.visible = true;
+        scoopMeatGroup.visible = sliceProgress > 0.25;
+      }
+      if (slicerGain && audio) {
+        slicerGain.gain.setTargetAtTime(0.045, audio.currentTime, 0.05);
+        slicerOsc.frequency.setTargetAtTime(140 + sliceProgress * 55, audio.currentTime, 0.06);
+      }
+      if (sliceProgress >= 1) {
+        meatShaved = true;
+        keys.KeyE = false; pointerDownHolding = false;
+        spawnBurst(new THREE.Vector3(stations.spit.x, 1.48, 1.18), 0xe69c56, 12, 0.018);
+        playSfx("meatTip");
+        say("Scoop full! Turn back to the customer and tip the meat in.");
+      }
+    } else {
+      knifeSpin = Math.max(0, knifeSpin - dt * 3);
+      if (rotaryKnife) {
+        rotaryKnife.position.lerp(new THREE.Vector3(stations.spit.x - 0.36, 1.42, 1.18), dt * 8);
+        rotaryKnife.rotation.z = THREE.MathUtils.lerp(rotaryKnife.rotation.z, 0, dt * 8);
+      }
+      if (slicerGain && audio) slicerGain.gain.setTargetAtTime(0, audio.currentTime, 0.06);
+      if (!meatShaved) sliceProgress = Math.max(0, sliceProgress - dt * 0.45);
+      if (heldScoop) heldScoop.visible = meatShaved && !meatPlaced;
+    }
+
+    // Subtle bread pickup viewmodel flash right when grabbed
+    if (toastFlash > 0) {
+      toastFlash = Math.max(0, toastFlash - dt * 2.2);
+      if (carriedBread) {
+        carriedBread.visible = toastFlash > 0.15;
+        carriedBread.position.y = -0.25 + (1 - toastFlash) * -0.18;
+      }
+    } else if (carriedBread) {
+      carriedBread.visible = false;
+    }
+
+    if (orderActive) {
+      orderLeft -= dt;
+      if (orderLeft <= 0) {
+        orderLeft = 0; finishGame(false, "The customer walked out before getting their Döner.");
+      }
+    }
+
+    updateCharacters(dt);
+    updateEffects(dt);
+  }
+
+  // ---------- Canvas 2D HUD & Overlays ----------
+  function formatTime(v) {
+    const s = Math.max(0, Math.ceil(v));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  function roundRect(x, y, w, h, r, fill, stroke = null) {
+    hud.beginPath();
+    hud.moveTo(x + r, y);
+    hud.arcTo(x + w, y, x + w, y + h, r);
+    hud.arcTo(x + w, y + h, x, y + h, r);
+    hud.arcTo(x, y + h, x, y, r);
+    hud.arcTo(x, y, x + w, y, r);
+    hud.closePath();
+    if (fill) { hud.fillStyle = fill; hud.fill(); }
+    if (stroke) { hud.strokeStyle = stroke; hud.lineWidth = 1.2; hud.stroke(); }
+  }
+
+  function txt(val, x, y, size = 14, color = "#f7efe2", weight = 500, align = "left") {
+    hud.font = `${weight} ${size}px system-ui,-apple-system,"Segoe UI",sans-serif`;
+    hud.textAlign = align; hud.textBaseline = "alphabetic"; hud.fillStyle = color; hud.fillText(val, x, y);
+  }
+
+  function panel(x, y, w, h, a = 0.88) {
+    roundRect(x, y, w, h, 12, `rgba(17,20,22,${a})`, "rgba(230,145,62,0.38)");
+  }
+
+  function drawTitle(w, h) {
+    buttonRects = {};
+    hud.fillStyle = "rgba(10,12,14,0.42)"; hud.fillRect(0, 0, w, h);
+    const cw = Math.min(540, w - 32), ch = 415, x = (w - cw) / 2, y = (h - ch) / 2;
+    panel(x, y, cw, ch, 0.94);
+    txt("BERLIN IMBISS  ·  SPÄTSCHICHT", w / 2, y + 48, 12, "#f2a447", 800, "center");
+    txt("DÖNER KEBAB", w / 2, y + 114, Math.min(56, w * 0.11), "#fff2db", 900, "center");
+    txt("89 kr  ·  Kalbfleisch · Salat · Sauce", w / 2, y + 150, 14, "#b8c7c2", 600, "center");
+
+    const bx = w / 2 - 140, by = y + 190, bw = 280, bh = 54;
+    roundRect(bx, by, bw, bh, 12, "#e38e32");
+    buttonRects.start = { x: bx, y: by, w: bw, h: bh };
+    txt("OPEN FOR BUSINESS", w / 2, by + 33, 15, "#16110a", 850, "center");
+
+    txt("Face the customer at the glass salad bar · Shave meat behind you", w / 2, y + 292, 12, "#d8d1c5", 500, "center");
+    txt("WASD move · Mouse look (or drag) · E / Click interact · Esc pause", w / 2, y + 324, 12, "#9bb0aa", 500, "center");
+    txt(`${ORDER_GOAL} orders · ${formatTime(SHIFT_DURATION)} late-night shift`, w / 2, y + 354, 12, "#9bb0aa", 500, "center");
+    if (bootError) {
+      roundRect(x + 18, y + ch - 46, cw - 36, 32, 8, "rgba(165,45,35,0.96)");
+      txt(bootError, w / 2, y + ch - 25, 12, "#fff", 650, "center");
+    }
+  }
+
+  function drawHud(w, h) {
+    const m = 16;
+    // Top-left order pill
+    panel(m, m, 240, 48, 0.88);
+    txt("BERLIN DÖNER IMBISS", m + 14, m + 19, 10, "#f2a447", 800);
+    txt(`ORDER ${Math.min(served + 1, ORDER_GOAL)} / ${ORDER_GOAL}`, m + 14, m + 38, 15, "#fff2db", 800);
+
+    // Top-right cash & timer
+    panel(w - 196, m, 180, 48, 0.88);
+    txt(`${earnings} kr`, w - 180, m + 20, 15, "#f2b24c", 850);
+    txt(`SHIFT ${formatTime(shiftLeft)}`, w - 180, m + 38, 12, "#c8cfc9", 600);
+
+    // Compact step checklist ticket on left
+    const tw = 240;
+    panel(m, 76, tw, 242, 0.86);
+    txt("TICKET  ·  DÖNER (89 kr)", m + 14, 98, 10, "#f2a447", 850);
+    if (orderActive) {
+      const ratio = THREE.MathUtils.clamp(orderLeft / ORDER_DURATION, 0, 1);
+      roundRect(m + 14, 108, tw - 28, 6, 3, "rgba(255,255,255,0.14)");
+      roundRect(m + 14, 108, (tw - 28) * ratio, 6, 3, orderLeft < 14 ? "#eb6a53" : "#5cc486");
+    } else {
+      txt("Customer waiting at glass", m + 14, 114, 10, "#75cf9b", 600);
+    }
+    const steps = [
+      ["Take order", orderActive],
+      ["Toast Fladenbrot", breadReady],
+      ["Shave meat (back spit)", meatShaved],
+      ["Tip meat into bread", meatPlaced],
+      ["Scoop salad (tongs)", saladPlaced],
+      ["Sauce & foil wrap", sauceWrapped],
+      ["Slide to customer", kebabServed],
+      ["Collect payment", paymentDue === false && kebabServed]
+    ];
+    let ry = 136;
+    const activeIdx = steps.findIndex(([, done]) => !done);
+    steps.forEach(([label, done], i) => {
+      hud.beginPath(); hud.arc(m + 20, ry - 4, 5, 0, Math.PI * 2);
+      hud.fillStyle = done ? "#5cc486" : i === activeIdx ? "#f2a447" : "#434c4e";
+      hud.fill();
+      txt(label, m + 32, ry, 11.5, done ? "#8bd1a5" : i === activeIdx ? "#fff2db" : "#9ba3a6", i === activeIdx ? 750 : 500);
+      ry += 22;
+    });
+
+    // Context action prompt at bottom center
+    const t = currentTask();
+    if (t && inReach(t)) {
+      const pw = Math.min(360, w - 32);
+      panel((w - pw) / 2, h - 88, pw, 54, 0.94);
+      const label = t.type === "spit" ? "HOLD E / CLICK  ·  SHAVE MEAT" : `E / CLICK  ·  ${t.action.toUpperCase()}`;
+      txt(label, w / 2, h - 56, 12.5, "#fff2db", 850, "center");
+      if (t.type === "spit" && sliceProgress > 0) {
+        roundRect(w / 2 - 110, h - 46, 220, 5, 3, "rgba(255,255,255,0.18)");
+        roundRect(w / 2 - 110, h - 46, 220 * sliceProgress, 5, 3, "#f2a447");
+      }
+    } else if (t) {
+      const hint = t.type === "spit" ? "Turn around (back wall) to the Kalbfleisch spit" : `Move to: ${t.name}`;
+      panel(w / 2 - 175, h - 56, 350, 36, 0.78);
+      txt(hint, w / 2, h - 34, 11.5, "#ded7cb", 600, "center");
+    }
+
+    // Customer speech bubble & toast notification
+    if (orderQuote && performance.now() < quoteUntil) {
+      roundRect(w / 2 - 150, 22, 300, 34, 10, "rgba(248,236,214,0.95)");
+      txt(`“${orderQuote}”`, w / 2, 43, 12, "#241d15", 700, "center");
+    }
+    if (message && performance.now() < messageUntil) {
+      const mw = Math.min(480, w - 32);
+      panel((w - mw) / 2, orderQuote && performance.now() < quoteUntil ? 64 : 22, mw, 36, 0.9);
+      txt(message, w / 2, (orderQuote && performance.now() < quoteUntil ? 86 : 44), 12, "#fff2db", 600, "center");
+    }
+    if (floatingCash && performance.now() < floatingCash.until) {
+      const p = 1 - (floatingCash.until - performance.now()) / 1400;
+      txt(floatingCash.text, w / 2, h * 0.42 - p * 36, 24, "#ffd166", 900, "center");
+    }
+
+    // Minimal crosshair dot
+    const cx = w / 2, cy = h / 2;
+    hud.beginPath(); hud.arc(cx, cy, t && inReach(t) ? 4 : 2.5, 0, Math.PI * 2);
+    hud.fillStyle = t && inReach(t) ? "rgba(242,164,71,0.95)" : "rgba(255,245,228,0.65)";
+    hud.fill();
+  }
+
+  function drawOverlay(w, h) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.8);
+    hud.setTransform(dpr, 0, 0, dpr, 0, 0);
+    hud.clearRect(0, 0, w, h);
+    if (screen === "title") return drawTitle(w, h);
+    if (screen === "playing") return drawHud(w, h);
+
+    buttonRects = {};
+    hud.fillStyle = "rgba(8,10,12,0.68)"; hud.fillRect(0, 0, w, h);
+    const cw = Math.min(480, w - 32), ch = screen === "over" ? 378 : 352;
+    const x = (w - cw) / 2, y = (h - ch) / 2;
+    panel(x, y, cw, ch, 0.96);
+    if (screen === "paused") {
+      txt("PAUSE", w / 2, y + 66, 28, "#fff2db", 900, "center");
+      txt("Customers are waiting at the glass.", w / 2, y + 100, 13, "#b8c4c0", 500, "center");
+      const bw = 250, bh = 48, bx = w / 2 - bw / 2;
+      const by1 = y + 132, by2 = y + 194, by3 = y + 256;
+      roundRect(bx, by1, bw, bh, 11, "#e38e32");
+      buttonRects.resume = { x: bx, y: by1, w: bw, h: bh };
+      txt("RESUME SHIFT", w / 2, by1 + 30, 13, "#16110a", 850, "center");
+
+      roundRect(bx, by2, bw, bh, 11, "rgba(255,255,255,0.08)", "rgba(230,145,62,0.5)");
+      buttonRects.restart = { x: bx, y: by2, w: bw, h: bh };
+      txt("RESTART SHIFT", w / 2, by2 + 30, 13, "#fff2db", 750, "center");
+
+      roundRect(bx, by3, bw, bh, 11, "rgba(255,255,255,0.04)", "rgba(180,195,190,0.35)");
+      buttonRects.title = { x: bx, y: by3, w: bw, h: bh };
+      txt("BACK TO TITLE", w / 2, by3 + 30, 13, "#cbd5d1", 700, "center");
+    } else {
+      txt(won ? "FEIERABEND!" : "SHIFT OVER", w / 2, y + 66, 28, won ? "#75d49c" : "#f28466", 900, "center");
+      txt(`${served} / ${ORDER_GOAL} orders served`, w / 2, y + 114, 18, "#fff2db", 800, "center");
+      txt(`${earnings} kr earned  ·  streak x${streak}`, w / 2, y + 144, 14, "#f2b24c", 700, "center");
+      txt(message, w / 2, y + 178, 12, "#c2ccc8", 500, "center");
+      const bw = 260, bh = 48, bx = w / 2 - bw / 2;
+      const by1 = y + 216, by2 = y + 278;
+      roundRect(bx, by1, bw, bh, 11, "#e38e32");
+      buttonRects.restart = { x: bx, y: by1, w: bw, h: bh };
+      txt("ANOTHER SHIFT", w / 2, by1 + 30, 13, "#16110a", 850, "center");
+
+      roundRect(bx, by2, bw, bh, 11, "rgba(255,255,255,0.04)", "rgba(180,195,190,0.35)");
+      buttonRects.title = { x: bx, y: by2, w: bw, h: bh };
+      txt("BACK TO TITLE", w / 2, by2 + 30, 13, "#cbd5d1", 700, "center");
+    }
+  }
+
+  function hitButton(rect, cx, cy) {
+    return rect && cx >= rect.x && cx <= rect.x + rect.w && cy >= rect.y && cy <= rect.y + rect.h;
+  }
+
+  function resize() {
+    if (!renderer) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.8);
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(window.innerWidth, window.innerHeight, false);
+    if (camera) {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+    }
+    hudCanvas.width = Math.floor(window.innerWidth * dpr);
+    hudCanvas.height = Math.floor(window.innerHeight * dpr);
+  }
+
+  function render() {
+    if (!renderer || !scene || !camera) return;
+    const dt = Math.min(clock.getDelta(), 0.05);
+    update(dt);
+    const sway = player.bob > 0.01 && screen === "playing" ? Math.sin(elapsed * 11) * 0.022 * player.bob : 0;
+    camera.position.set(player.x, player.y + sway, player.z);
+    camera.rotation.set(player.pitch, -player.yaw, 0, "YXZ");
+    renderer.render(scene, camera);
+    drawOverlay(window.innerWidth, window.innerHeight);
+    requestAnimationFrame(render);
+  }
+
+  // ---------- Input Handling ----------
+  function handleKeyDown(e) {
+    const code = e.code;
+    if (["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "ShiftLeft", "ShiftRight", "KeyE"].includes(code)) e.preventDefault();
+    if (code === "Escape") { if (screen === "playing" || screen === "paused") pauseGame(); return; }
+    if (code === "KeyE") {
+      if (keys.KeyE) return;
+      keys.KeyE = true;
+      const t = currentTask();
+      if (t && t.type !== "spit") interact();
+      return;
+    }
+    keys[code] = true;
+  }
+  function handleKeyUp(e) { keys[e.code] = false; }
+
+  function handleMouseMove(e) {
+    if (screen !== "playing") return;
+    let dx = 0, dy = 0;
+    if (document.pointerLockElement === renderer.domElement) {
+      dx = e.movementX; dy = e.movementY;
+    } else if (dragLook) {
+      dx = e.clientX - lastMouseX; dy = e.clientY - lastMouseY;
+      lastMouseX = e.clientX; lastMouseY = e.clientY;
+    } else return;
+    player.yaw += dx * 0.0022;
+    player.pitch = THREE.MathUtils.clamp(player.pitch - dy * 0.0019, -0.95, 0.72);
+  }
+
+  function handlePointerDown(e) {
+    if (screen !== "playing") return;
+    if (document.pointerLockElement === renderer.domElement) {
+      const t = currentTask();
+      if (t && t.type === "spit" && inReach(t)) pointerDownHolding = true;
+      else interact();
+    } else {
+      dragLook = true; lastMouseX = e.clientX; lastMouseY = e.clientY;
+      const t = currentTask();
+      if (t && t.type === "spit" && inReach(t)) pointerDownHolding = true;
+    }
+  }
+
+  function handleClick(e) {
+    const cx = e.clientX, cy = e.clientY;
+    if (screen === "title") {
+      if (hitButton(buttonRects.start, cx, cy)) beginShift();
+    } else if (screen === "paused") {
+      if (hitButton(buttonRects.resume, cx, cy)) pauseGame();
+      else if (hitButton(buttonRects.restart, cx, cy)) beginShift();
+      else if (hitButton(buttonRects.title, cx, cy)) returnToTitle();
+    } else if (screen === "over") {
+      if (hitButton(buttonRects.restart, cx, cy)) beginShift();
+      else if (hitButton(buttonRects.title, cx, cy)) returnToTitle();
+    } else if (screen === "playing" && document.pointerLockElement !== renderer.domElement) {
+      enableAudio();
+      requestPointerLock();
+    }
+  }
+
+  function start() {
+    if (bootError || !renderer) {
+      loading.textContent = bootError || "WebGL 2 unavailable. Try a current browser.";
+      return;
+    }
+    try {
+      createScene();
+      loading.style.display = "none";
+      window.addEventListener("resize", resize);
+      window.addEventListener("keydown", handleKeyDown);
+      window.addEventListener("keyup", handleKeyUp);
+      window.addEventListener("mousemove", handleMouseMove);
+      hudCanvas.addEventListener("pointerdown", handlePointerDown);
+      window.addEventListener("pointerup", () => { dragLook = false; pointerDownHolding = false; });
+      window.addEventListener("blur", () => { if (screen === "playing") pauseGame(); });
+      hudCanvas.addEventListener("click", handleClick);
+      resize();
+      requestAnimationFrame(render);
+    } catch (error) {
+      bootError = "Game setup failed: " + error.message;
+      console.error(error);
+      loading.textContent = bootError;
+    }
+  }
+
+  start();
+})();
+</script>
+</body>
+</html>
