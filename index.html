@@ -45,7 +45,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js"
+        "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
       }
     }
   </script>
@@ -57,6 +58,10 @@
 <div id="loading">Loading Three.js from CDN. Open through a local HTTP server with an internet connection.</div>
 <script type="module">
 import * as THREE from "three";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 
 (() => {
   "use strict";
@@ -64,7 +69,8 @@ import * as THREE from "three";
   const hudCanvas = document.getElementById("hud");
   const hud = hudCanvas.getContext("2d");
   const loading = document.getElementById("loading");
-  let renderer, scene, camera, clock;
+  let renderer, composer, bloomPass, scene, camera, clock;
+  let useBloom = false;
   let bootError = "";
   let elapsed = 0;
 
@@ -160,8 +166,25 @@ import * as THREE from "three";
   let target = null;
 
   let vealSpit = null;
+  let vealMeatMesh = null;
+  let vealSpitBasePos = null;
+  let vealSpitCanvas = null;
+  let vealSpitCtx = null;
+  let vealSpitBaseImg = null;
+  let vealSpitTex = null;
+  let spitGrid = null; // 24 angular x 12 height sectors tracking roast (0=raw/fresh-cut, 1=crispy browned)
+  let spitCarve = null; // 24 angular x 12 height sectors tracking carve depth (0..1)
+  let spitDirty = false;
+  let spitFlushTimer = 0;
   let chickenSpit = null;
   let spitBurners = [];
+  let greaseDrops = [];
+  let streetCars = [];
+  let breadCrumbsDecal = null;
+  let shadowTex = null;
+  let lightConeTex = null;
+  let ribbonGeo = null;
+  let contactShadowMatCache = null;
   let rotaryKnife = null;
   let knifeSpin = 0;
   let grillLid = null;
@@ -245,38 +268,121 @@ import * as THREE from "three";
     return addMesh(geo.cyl, mat, x, y, z, sx, sy, sz, parent, cast, receive);
   }
 
+  function makeCurledRibbonGeometry() {
+    const g = new THREE.PlaneGeometry(0.056, 0.022, 6, 2);
+    const pos = g.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const px = pos.getX(i), py = pos.getY(i);
+      const t = px / 0.028;
+      pos.setZ(i, Math.sin(t * 2.1) * 0.006 + (py / 0.011) * (py / 0.011) * 0.0022);
+      pos.setY(i, py + Math.cos(t * 1.4) * 0.003);
+    }
+    g.computeVertexNormals();
+    return g;
+  }
+
+  function initHelperTextures() {
+    // Soft radial contact shadow / AO decal
+    const sc = document.createElement("canvas");
+    sc.width = sc.height = 128;
+    const sg = sc.getContext("2d");
+    const gr = sg.createRadialGradient(64, 64, 6, 64, 64, 60);
+    gr.addColorStop(0, "rgba(0,0,0,0.58)");
+    gr.addColorStop(0.55, "rgba(0,0,0,0.28)");
+    gr.addColorStop(1, "rgba(0,0,0,0)");
+    sg.fillStyle = gr; sg.fillRect(0, 0, 128, 128);
+    shadowTex = new THREE.CanvasTexture(sc);
+    contactShadowMatCache = new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, opacity: 0.78, depthWrite: false });
+
+    // Soft vertical volumetric light haze gradient
+    const lc = document.createElement("canvas");
+    lc.width = 64; lc.height = 128;
+    const lg = lc.getContext("2d");
+    const lgr = lg.createLinearGradient(0, 0, 0, 128);
+    lgr.addColorStop(0, "rgba(255,215,155,0.22)");
+    lgr.addColorStop(0.5, "rgba(255,195,120,0.08)");
+    lgr.addColorStop(1, "rgba(255,190,100,0)");
+    lg.fillStyle = lgr; lg.fillRect(0, 0, 64, 128);
+    lightConeTex = new THREE.CanvasTexture(lc);
+    ribbonGeo = makeCurledRibbonGeometry();
+  }
+
+  function addContactShadow(x, y, z, w, d, opacity = 0.72, parent = scene) {
+    const m = opacity === 0.72 ? contactShadowMatCache : new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, opacity, depthWrite: false });
+    const p = new THREE.Mesh(geo.plane, m);
+    p.position.set(x, y, z);
+    p.rotation.x = -Math.PI / 2;
+    p.scale.set(w, d, 1);
+    p.renderOrder = 1;
+    parent.add(p);
+    return p;
+  }
+
+  function addLightCone(x, topY, z, topR, botR, height, color = 0xffcf88, opacity = 0.14) {
+    const g = new THREE.CylinderGeometry(topR, botR, height, 24, 1, true);
+    const m = new THREE.MeshBasicMaterial({
+      color,
+      alphaMap: lightConeTex,
+      transparent: true,
+      opacity,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide
+    });
+    const cone = new THREE.Mesh(g, m);
+    cone.position.set(x, topY - height * 0.5, z);
+    scene.add(cone);
+    return cone;
+  }
+
   // ---------- Procedural Environment Map (PMREM) ----------
   function buildEnvironmentMap() {
     const pmrem = new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader();
     const envScene = new THREE.Scene();
-    envScene.background = new THREE.Color(0x1f2224);
+    envScene.background = new THREE.Color(0x16191c);
 
-    // Warm overhead pendant glow panels
-    const warmMat = new THREE.MeshBasicMaterial({ color: 0xffd196 });
-    const coolMat = new THREE.MeshBasicMaterial({ color: 0xdff6ff });
-    const orangeMat = new THREE.MeshBasicMaterial({ color: 0xff7728 });
-    const darkMat = new THREE.MeshBasicMaterial({ color: 0x2a2f32 });
+    // Warm overhead pendant light rings & ceiling bounce
+    const warmMat = new THREE.MeshBasicMaterial({ color: 0xffd7a0 });
+    const warmBright = new THREE.MeshBasicMaterial({ color: 0xffe6bf });
+    const coolMat = new THREE.MeshBasicMaterial({ color: 0xe3f8ff });
+    const orangeMat = new THREE.MeshBasicMaterial({ color: 0xff6e24 });
+    const neonRed = new THREE.MeshBasicMaterial({ color: 0xff4028 });
+    const darkMat = new THREE.MeshBasicMaterial({ color: 0x1e2226 });
+    const emeraldBounce = new THREE.MeshBasicMaterial({ color: 0x1f473c });
 
     const floor = new THREE.Mesh(new THREE.PlaneGeometry(20, 20), darkMat);
     floor.rotation.x = -Math.PI / 2; floor.position.y = -3; envScene.add(floor);
 
-    for (const px of [-3, 0, 3]) {
-      const strip = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.8), warmMat);
-      strip.position.set(px, 4.5, -1); strip.rotation.x = Math.PI / 2; envScene.add(strip);
+    for (const px of [-3.1, 0, 3.1]) {
+      const strip = new THREE.Mesh(new THREE.CircleGeometry(0.95, 24), warmBright);
+      strip.position.set(px, 4.4, -0.8); strip.rotation.x = Math.PI / 2; envScene.add(strip);
+      const halo = new THREE.Mesh(new THREE.PlaneGeometry(2.1, 0.85), warmMat);
+      halo.position.set(px, 4.6, -1.6); halo.rotation.x = Math.PI / 2; envScene.add(halo);
     }
-    const saladLed = new THREE.Mesh(new THREE.PlaneGeometry(5, 0.7), coolMat);
-    saladLed.position.set(0, 1.5, -3.5); envScene.add(saladLed);
+    const saladLed = new THREE.Mesh(new THREE.PlaneGeometry(5.5, 0.55), new THREE.MeshBasicMaterial({ color: 0x5c727a }));
+    saladLed.position.set(0, 1.35, -3.2); envScene.add(saladLed);
 
-    const grillGlow = new THREE.Mesh(new THREE.PlaneGeometry(3, 2), orangeMat);
-    grillGlow.position.set(0, 1.8, 4.5); grillGlow.rotation.y = Math.PI; envScene.add(grillGlow);
+    const fridgePanel = new THREE.Mesh(new THREE.PlaneGeometry(2.0, 3.5), coolMat);
+    fridgePanel.position.set(4.8, 1.5, 2.5); fridgePanel.rotation.y = -Math.PI * 0.7; envScene.add(fridgePanel);
 
-    const streetBlue = new THREE.Mesh(new THREE.PlaneGeometry(8, 3), new THREE.MeshBasicMaterial({ color: 0x3b5878 }));
-    streetBlue.position.set(0, 1.2, -7); envScene.add(streetBlue);
+    const grillGlow1 = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 2.4), orangeMat);
+    grillGlow1.position.set(-1.1, 1.8, 4.6); grillGlow1.rotation.y = Math.PI; envScene.add(grillGlow1);
+    const grillGlow2 = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 2.2), orangeMat);
+    grillGlow2.position.set(1.5, 1.7, 4.6); grillGlow2.rotation.y = Math.PI; envScene.add(grillGlow2);
 
-    const rt = pmrem.fromScene(envScene, 0.04);
+    const streetBlue = new THREE.Mesh(new THREE.PlaneGeometry(10, 3.2), new THREE.MeshBasicMaterial({ color: 0x385880 }));
+    streetBlue.position.set(0, 1.4, -7.2); envScene.add(streetBlue);
+
+    const windowNeon = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 0.65), neonRed);
+    windowNeon.position.set(2.4, 2.3, -6.5); envScene.add(windowNeon);
+
+    const sideTile = new THREE.Mesh(new THREE.PlaneGeometry(8, 3), emeraldBounce);
+    sideTile.position.set(-6, 0.4, 0); sideTile.rotation.y = Math.PI / 2; envScene.add(sideTile);
+
+    const rt = pmrem.fromScene(envScene, 0.032);
     scene.environment = rt.texture;
-    if ("environmentIntensity" in scene) scene.environmentIntensity = 0.72;
+    if ("environmentIntensity" in scene) scene.environmentIntensity = 0.88;
     pmrem.dispose();
   }
 
@@ -363,24 +469,54 @@ import * as THREE from "three";
       }
     }, 5, 5, false);
 
-    // 3. Brushed stainless steel
+    // 3. Brushed stainless steel WITH subtle grease smudges & cloth wipe streaks
     const steelColor = makeTexture(512, 256, (c, w, h) => {
-      c.fillStyle = "#bfc4c7"; c.fillRect(0, 0, w, h);
+      c.fillStyle = "#c1c6c9"; c.fillRect(0, 0, w, h);
       for (let y = 0; y < h; y++) {
         const s = 175 + Math.floor((rng() - 0.5) * 32);
         c.fillStyle = `rgba(${s},${s + 2},${s + 4},0.35)`;
         c.fillRect(0, y, w, 1);
       }
+      // Subtle wiped smudge clouds
+      for (let i = 0; i < 28; i++) {
+        const sx = rng() * w, sy = rng() * h, rad = 22 + rng() * 48;
+        const g = c.createRadialGradient(sx, sy, 2, sx, sy, rad);
+        g.addColorStop(0, "rgba(155,152,144,0.16)");
+        g.addColorStop(1, "rgba(155,152,144,0)");
+        c.fillStyle = g; c.beginPath(); c.arc(sx, sy, rad, 0, Math.PI * 2); c.fill();
+      }
     }, 2, 1, true);
 
     const steelRough = makeTexture(512, 256, (c, w, h) => {
-      c.fillStyle = "#525252"; c.fillRect(0, 0, w, h);
+      c.fillStyle = "#484848"; c.fillRect(0, 0, w, h);
       for (let y = 0; y < h; y++) {
-        const s = 58 + Math.floor(rng() * 52);
+        const s = 48 + Math.floor(rng() * 48);
         c.fillStyle = `rgb(${s},${s},${s})`;
         c.fillRect(0, y, w, 1);
       }
+      // Glossy oily finger/grease smudges & matte wiped zones
+      for (let i = 0; i < 36; i++) {
+        const sx = rng() * w, sy = rng() * h, rad = 16 + rng() * 44;
+        const v = rng() > 0.45 ? 115 : 22;
+        const g = c.createRadialGradient(sx, sy, 2, sx, sy, rad);
+        g.addColorStop(0, `rgba(${v},${v},${v},0.48)`);
+        g.addColorStop(1, `rgba(${v},${v},${v},0)`);
+        c.fillStyle = g; c.beginPath(); c.arc(sx, sy, rad, 0, Math.PI * 2); c.fill();
+      }
     }, 2, 1, false);
+
+    // Subtle frosted condensation map for chilled fridge & salad bar glass lower band
+    const frostMap = makeTexture(256, 256, (c, w, h) => {
+      const gr = c.createLinearGradient(0, 0, 0, h);
+      gr.addColorStop(0, "rgba(255,255,255,0.06)");
+      gr.addColorStop(0.55, "rgba(225,245,248,0.16)");
+      gr.addColorStop(1, "rgba(215,240,245,0.42)");
+      c.fillStyle = gr; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 140; i++) {
+        c.fillStyle = `rgba(255,255,255,${0.08 + rng() * 0.16})`;
+        c.beginPath(); c.arc(rng() * w, h * 0.4 + rng() * h * 0.6, 1 + rng() * 2.4, 0, Math.PI * 2); c.fill();
+      }
+    }, 1, 1, true);
 
     // 4. Deep emerald-teal vertical Imbiss counter facade tiles
     const facadeColor = makeTexture(512, 256, (c, w, h) => {
@@ -466,7 +602,7 @@ import * as THREE from "three";
       }
     }, 1, 1, true);
 
-    // 8. Toasted Fladenbrot with sesame & nigella seeds
+    // 8. Toasted Fladenbrot with sesame, nigella seeds & diagonal char grill marks
     const breadColor = makeTexture(256, 256, (c, w, h) => {
       c.fillStyle = "#d99d4e"; c.fillRect(0, 0, w, h);
       for (let i = 0; i < 80; i++) {
@@ -478,12 +614,74 @@ import * as THREE from "three";
         c.fillStyle = g; c.beginPath(); c.arc(rx, ry, rad, 0, Math.PI * 2); c.fill();
       }
       // White sesame + black nigella seeds
-      for (let i = 0; i < 150; i++) {
+      for (let i = 0; i < 170; i++) {
         c.save(); c.translate(rng() * w, rng() * h); c.rotate(rng() * Math.PI);
-        c.fillStyle = rng() > 0.3 ? "#f6e5b8" : "#1d1815";
+        c.fillStyle = rng() > 0.32 ? "#f6e5b8" : "#1d1815";
         c.beginPath(); c.ellipse(0, 0, 2.8, 1.3, 0, 0, Math.PI * 2); c.fill();
         c.restore();
       }
+    }, 1, 1, true);
+
+    const breadToastedColor = makeTexture(256, 256, (c, w, h) => {
+      c.fillStyle = "#cf8c3e"; c.fillRect(0, 0, w, h);
+      // Crispy diagonal Kontaktgrill char stripes
+      c.save();
+      c.translate(w / 2, h / 2); c.rotate(-0.48);
+      for (let x = -w; x < w; x += 28) {
+        const sg = c.createLinearGradient(x - 6, 0, x + 6, 0);
+        sg.addColorStop(0, "rgba(58,24,8,0)");
+        sg.addColorStop(0.5, "rgba(52,20,6,0.72)");
+        sg.addColorStop(1, "rgba(58,24,8,0)");
+        c.fillStyle = sg; c.fillRect(x - 7, -h, 14, h * 2);
+      }
+      c.restore();
+      for (let i = 0; i < 180; i++) {
+        c.save(); c.translate(rng() * w, rng() * h); c.rotate(rng() * Math.PI);
+        c.fillStyle = rng() > 0.32 ? "#f2ddb0" : "#14100d";
+        c.beginPath(); c.ellipse(0, 0, 2.8, 1.3, 0, 0, Math.PI * 2); c.fill();
+        c.restore();
+      }
+    }, 1, 1, true);
+
+    const breadCrumbTex = makeTexture(256, 256, (c, w, h) => {
+      c.fillStyle = "#e8cfa0"; c.fillRect(0, 0, w, h);
+      for (let i = 0; i < 420; i++) {
+        c.fillStyle = rng() > 0.3 ? "rgba(175,130,72,0.34)" : "rgba(255,244,218,0.4)";
+        c.beginPath(); c.ellipse(rng() * w, rng() * h, 1.5 + rng() * 5, 1 + rng() * 3.5, rng() * Math.PI, 0, Math.PI * 2); c.fill();
+      }
+    }, 1, 1, true);
+
+    // Subtle bread & spice crumb scatter decal for cutting board
+    const crumbDecalTex = makeTexture(256, 128, (c, w, h) => {
+      c.clearRect(0, 0, w, h);
+      for (let i = 0; i < 110; i++) {
+        const px = w * 0.15 + rng() * w * 0.7;
+        const py = h * 0.15 + rng() * h * 0.7;
+        c.fillStyle = rng() > 0.35 ? "rgba(195,140,68,0.65)" : rng() > 0.5 ? "rgba(170,35,22,0.55)" : "rgba(85,140,55,0.5)";
+        c.beginPath(); c.arc(px, py, 1 + rng() * 2.8, 0, Math.PI * 2); c.fill();
+      }
+    }, 1, 1, true);
+
+    // Neon window sign ("DÖNER" warm red-orange glowing glass tubes)
+    const neonTex = makeTexture(512, 160, (c, w, h) => {
+      c.clearRect(0, 0, w, h);
+      c.strokeStyle = "#ff5a2e"; c.lineWidth = 5;
+      c.strokeRect(14, 14, w - 28, h - 28);
+      c.textAlign = "center"; c.textBaseline = "middle";
+      c.font = "900 92px system-ui,sans-serif";
+      c.shadowColor = "#ff3c14"; c.shadowBlur = 20;
+      c.strokeStyle = "#ff4e22"; c.lineWidth = 8; c.strokeText("DÖNER", w / 2, h / 2 + 4);
+      c.fillStyle = "#ffe5cf"; c.fillText("DÖNER", w / 2, h / 2 + 4);
+    }, 1, 1, true);
+
+    // Tip jar label ("TRINKGELD")
+    const tipTex = makeTexture(256, 128, (c, w, h) => {
+      c.fillStyle = "#f4ebda"; c.fillRect(0, 0, w, h);
+      c.strokeStyle = "#2b2117"; c.lineWidth = 5; c.strokeRect(6, 6, w - 12, h - 12);
+      c.fillStyle = "#1c150f"; c.textAlign = "center"; c.font = "900 32px system-ui";
+      c.fillText("TRINKGELD", w / 2, 62);
+      c.fillStyle = "#c96f22"; c.font = "700 22px system-ui";
+      c.fillText("DANKE!", w / 2, 98);
     }, 1, 1, true);
 
     // 9. Shredded salad textures
@@ -662,7 +860,7 @@ import * as THREE from "three";
     mats.wallTile = new THREE.MeshStandardMaterial({ map: subwayColor, bumpMap: subwayBump, bumpScale: 0.015, roughnessMap: subwayRough, roughness: 0.9, metalness: 0.02 });
     mats.floor = new THREE.MeshStandardMaterial({ map: floorColor, roughnessMap: floorRough, roughness: 0.95, metalness: 0.06 });
     mats.ceiling = new THREE.MeshStandardMaterial({ color: 0x1a1e20, roughness: 0.92 });
-    mats.steel = new THREE.MeshStandardMaterial({ map: steelColor, roughnessMap: steelRough, metalness: 0.88, roughness: 0.48 });
+    mats.steel = new THREE.MeshStandardMaterial({ map: steelColor, roughnessMap: steelRough, metalness: 0.84, roughness: 0.52, envMapIntensity: 0.72 });
     mats.steelDark = new THREE.MeshStandardMaterial({ color: 0x3b4144, roughnessMap: steelRough, metalness: 0.78, roughness: 0.45 });
     mats.chrome = new THREE.MeshStandardMaterial({ color: 0xdce2e5, metalness: 0.95, roughness: 0.14 });
     mats.counterFacade = new THREE.MeshStandardMaterial({ map: facadeColor, bumpMap: facadeBump, bumpScale: 0.02, roughness: 0.34, metalness: 0.08 });
@@ -670,13 +868,20 @@ import * as THREE from "three";
     mats.oak = new THREE.MeshStandardMaterial({ map: oakColor, roughness: 0.68 });
     mats.black = new THREE.MeshStandardMaterial({ color: 0x181b1d, roughness: 0.58, metalness: 0.25 });
     mats.rubber = new THREE.MeshStandardMaterial({ color: 0x151718, roughness: 0.92 });
-    mats.glass = new THREE.MeshPhysicalMaterial({ color: 0xdbf4ee, transparent: true, opacity: 0.22, roughness: 0.08, metalness: 0.05, reflectivity: 0.9, side: THREE.DoubleSide, depthWrite: false });
-    mats.veal = new THREE.MeshStandardMaterial({ map: vealColor, bumpMap: meatBump, bumpScale: 0.022, roughness: 0.54, metalness: 0.05 });
-    mats.vealInner = new THREE.MeshStandardMaterial({ color: 0x9c5538, roughness: 0.62 });
-    mats.chicken = new THREE.MeshStandardMaterial({ map: chickenColor, bumpMap: meatBump, bumpScale: 0.018, roughness: 0.52 });
-    mats.meatRibbon = new THREE.MeshStandardMaterial({ map: vealColor, roughness: 0.5, side: THREE.DoubleSide });
-    mats.bread = new THREE.MeshStandardMaterial({ map: breadColor, roughness: 0.88 });
-    mats.breadCrumb = new THREE.MeshStandardMaterial({ color: 0xe6cb94, roughness: 0.96 });
+    mats.glass = new THREE.MeshPhysicalMaterial({ color: 0xdbf4ee, transparent: true, opacity: 0.20, roughness: 0.06, metalness: 0.06, reflectivity: 0.95, envMapIntensity: 1.4, side: THREE.DoubleSide, depthWrite: false });
+    mats.vitrineGlass = new THREE.MeshPhysicalMaterial({ color: 0xd8efea, transparent: true, opacity: 0.13, roughness: 0.18, metalness: 0.02, reflectivity: 0.35, envMapIntensity: 0.4, side: THREE.DoubleSide, depthWrite: false });
+    mats.glassFrosted = new THREE.MeshPhysicalMaterial({ map: frostMap, color: 0xe6f8f6, transparent: true, opacity: 0.24, roughness: 0.42, metalness: 0.02, reflectivity: 0.3, envMapIntensity: 0.35, side: THREE.DoubleSide, depthWrite: false });
+    mats.fatPool = new THREE.MeshStandardMaterial({ color: 0x6b3210, roughness: 0.08, metalness: 0.16, envMapIntensity: 1.35 });
+    mats.veal = new THREE.MeshStandardMaterial({ map: vealColor, bumpMap: meatBump, bumpScale: 0.026, roughness: 0.44, metalness: 0.08 });
+    mats.vealInner = new THREE.MeshStandardMaterial({ color: 0xb05b40, roughness: 0.56 });
+    mats.chicken = new THREE.MeshStandardMaterial({ map: chickenColor, bumpMap: meatBump, bumpScale: 0.02, roughness: 0.44, metalness: 0.06 });
+    mats.meatRibbon = new THREE.MeshStandardMaterial({ map: vealColor, roughness: 0.42, side: THREE.DoubleSide });
+    mats.bread = new THREE.MeshStandardMaterial({ map: breadColor, roughness: 0.86 });
+    mats.breadToasted = new THREE.MeshStandardMaterial({ map: breadToastedColor, roughness: 0.82 });
+    mats.breadCrumb = new THREE.MeshStandardMaterial({ map: breadCrumbTex, roughness: 0.96 });
+    mats.crumbDecal = new THREE.MeshBasicMaterial({ map: crumbDecalTex, transparent: true, opacity: 0.85, depthWrite: false });
+    mats.neonSign = new THREE.MeshBasicMaterial({ map: neonTex, color: new THREE.Color(2.1, 1.3, 1.0), transparent: true, side: THREE.DoubleSide, toneMapped: false });
+    mats.tipLabel = new THREE.MeshStandardMaterial({ map: tipTex, roughness: 0.8 });
     mats.lettuce = new THREE.MeshStandardMaterial({ map: lettuceTex, roughness: 0.78 });
     mats.cabbage = new THREE.MeshStandardMaterial({ map: cabbageTex, roughness: 0.76 });
     mats.tomatoMix = new THREE.MeshStandardMaterial({ map: tomatoMixTex, roughness: 0.42 });
@@ -684,13 +889,14 @@ import * as THREE from "three";
     mats.tomatoSolid = new THREE.MeshStandardMaterial({ color: 0xd83828, roughness: 0.35 });
     mats.cucumberSolid = new THREE.MeshStandardMaterial({ color: 0x7bc257, roughness: 0.45 });
     mats.foil = new THREE.MeshStandardMaterial({ color: 0xd2d7db, bumpMap: foilBump, bumpScale: 0.012, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide });
-    mats.burner = new THREE.MeshStandardMaterial({ color: 0xff6b1c, emissive: 0xff450a, emissiveIntensity: 3.2, roughness: 0.4 });
-    mats.ledCool = new THREE.MeshStandardMaterial({ color: 0xe6fbff, emissive: 0xd6f4ff, emissiveIntensity: 2.2, roughness: 0.2 });
-    mats.bulbWarm = new THREE.MeshStandardMaterial({ color: 0xffe2a8, emissive: 0xffae4a, emissiveIntensity: 2.8, roughness: 0.25 });
-    mats.menuBoard = new THREE.MeshBasicMaterial({ map: menuTex, toneMapped: false });
-    mats.headerSign = new THREE.MeshBasicMaterial({ map: headerTex, toneMapped: false });
-    mats.streetView = new THREE.MeshBasicMaterial({ map: streetTex, toneMapped: false });
-    mats.posScreen = new THREE.MeshBasicMaterial({ map: posTex, toneMapped: false });
+    mats.burner = new THREE.MeshStandardMaterial({ color: 0xff7020, emissive: 0xff480a, emissiveIntensity: 3.9, roughness: 0.38 });
+    mats.ledCool = new THREE.MeshStandardMaterial({ color: 0xdcf4fa, emissive: 0xbae8f2, emissiveIntensity: 0.92, roughness: 0.35 });
+    mats.bulbWarm = new THREE.MeshStandardMaterial({ color: 0xffdfab, emissive: 0xffad48, emissiveIntensity: 1.35, roughness: 0.28 });
+    // Keep crisp signage just below bloom threshold so menu & POS text stays razor-sharp
+    mats.menuBoard = new THREE.MeshBasicMaterial({ map: menuTex, color: new THREE.Color(0.92, 0.92, 0.92), toneMapped: true });
+    mats.headerSign = new THREE.MeshBasicMaterial({ map: headerTex, color: new THREE.Color(0.96, 0.92, 0.88), toneMapped: true });
+    mats.streetView = new THREE.MeshBasicMaterial({ map: streetTex, toneMapped: true });
+    mats.posScreen = new THREE.MeshBasicMaterial({ map: posTex, color: new THREE.Color(0.9, 0.9, 0.9), toneMapped: true });
     mats.glove = new THREE.MeshStandardMaterial({ color: 0x1d2024, roughness: 0.55 });
     mats.sauceHerb = new THREE.MeshStandardMaterial({ color: 0xe8e8d3, roughness: 0.32 });
     mats.sauceGarlic = new THREE.MeshStandardMaterial({ color: 0xf4ecd8, roughness: 0.3 });
@@ -747,7 +953,7 @@ import * as THREE from "three";
 
   function makeSpitGeometry(height = 0.78, bottomR = 0.14, topR = 0.25) {
     const pts = [];
-    const steps = 20;
+    const steps = 22;
     pts.push(new THREE.Vector2(0.01, 0));
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
@@ -756,7 +962,7 @@ import * as THREE from "three";
       pts.push(new THREE.Vector2(Math.max(0.04, baseR + wobble), t * height));
     }
     pts.push(new THREE.Vector2(0.02, height + 0.01));
-    const g = new THREE.LatheGeometry(pts, 28);
+    const g = new THREE.LatheGeometry(pts, 36);
     // Subtle organic asymmetry so rotation clearly reads as layered meat
     const pos = g.attributes.position;
     for (let i = 0; i < pos.count; i++) {
@@ -771,6 +977,164 @@ import * as THREE from "three";
     }
     g.computeVertexNormals();
     return g;
+  }
+
+  // ---------- Live Dynamic-Carving & Re-Browning Döner Spit ----------
+  const SPIT_U = 24;
+  const SPIT_V = 12;
+
+  function initLiveVealSpit(mesh) {
+    vealMeatMesh = mesh;
+    const pos = mesh.geometry.attributes.position;
+    vealSpitBasePos = new Float32Array(pos.array.length);
+    vealSpitBasePos.set(pos.array);
+
+    const w = 256, h = 128;
+    vealSpitCanvas = document.createElement("canvas");
+    vealSpitCanvas.width = w; vealSpitCanvas.height = h;
+    vealSpitCtx = vealSpitCanvas.getContext("2d");
+
+    // Seed base roasted meat pattern matching mats.veal
+    const rng = mulberry32(9001);
+    vealSpitCtx.fillStyle = "#5a2713"; vealSpitCtx.fillRect(0, 0, w, h);
+    for (let y = 0; y < h; y += 2) {
+      const band = rng();
+      let r, g, b;
+      if (band < 0.25) { r = 52; g = 22; b = 11; }
+      else if (band < 0.65) { r = 118; g = 55; b = 26; }
+      else if (band < 0.88) { r = 152; g = 78; b = 38; }
+      else { r = 186; g = 118; b = 68; }
+      vealSpitCtx.fillStyle = `rgb(${r + Math.floor((rng() - 0.5) * 16)},${g + Math.floor((rng() - 0.5) * 10)},${b + Math.floor((rng() - 0.5) * 8)})`;
+      vealSpitCtx.fillRect(0, y, w, 2.5);
+    }
+    for (let i = 0; i < 220; i++) {
+      vealSpitCtx.fillStyle = rng() > 0.35 ? "rgba(35,12,5,0.38)" : "rgba(255,180,105,0.2)";
+      vealSpitCtx.fillRect(rng() * w, rng() * h, 3 + rng() * 9, 1.5);
+    }
+    vealSpitBaseImg = vealSpitCtx.getImageData(0, 0, w, h);
+
+    vealSpitTex = new THREE.CanvasTexture(vealSpitCanvas);
+    vealSpitTex.colorSpace = THREE.SRGBColorSpace;
+    vealSpitTex.wrapS = THREE.RepeatWrapping;
+    vealSpitTex.wrapT = THREE.ClampToEdgeWrapping;
+    mesh.material = mats.veal.clone();
+    mesh.material.map = vealSpitTex;
+    mesh.material.needsUpdate = true;
+
+    spitGrid = new Float32Array(SPIT_U * SPIT_V).fill(1);
+    spitCarve = new Float32Array(SPIT_U * SPIT_V).fill(0);
+    spitDirty = false;
+  }
+
+  function resetLiveSpit() {
+    if (!vealMeatMesh || !spitGrid) return;
+    spitGrid.fill(1);
+    spitCarve.fill(0);
+    vealMeatMesh.geometry.attributes.position.array.set(vealSpitBasePos);
+    vealMeatMesh.geometry.attributes.position.needsUpdate = true;
+    vealMeatMesh.geometry.computeVertexNormals();
+    vealSpitCtx.putImageData(vealSpitBaseImg, 0, 0);
+    vealSpitTex.needsUpdate = true;
+    spitDirty = false;
+  }
+
+  function carveSpitAt(progress, dt) {
+    if (!vealSpit || !spitGrid) return;
+    // Find which local angle currently faces -Z (toward the player)
+    const rot = vealSpit.rotation.y;
+    // Local point on -Z side (player face) has world dir (0, 0, -1), inverse rotated by R_y(-rot)
+    const lx = Math.sin(rot);
+    const lz = -Math.cos(rot);
+    // LatheGeometry angle u goes 0..1 around +Z -> +X -> -Z -> -X
+    let localAng = Math.atan2(lx, lz);
+    if (localAng < 0) localAng += Math.PI * 2;
+    const centerU = (localAng / (Math.PI * 2)) * SPIT_U;
+    // Vertical sweep from upper-middle down toward lower rim
+    const targetV = THREE.MathUtils.clamp((1 - progress) * 0.72 + 0.16, 0.1, 0.9) * SPIT_V;
+
+    for (let u = 0; u < SPIT_U; u++) {
+      let du = Math.abs(u - centerU);
+      du = Math.min(du, SPIT_U - du);
+      if (du > 2.6) continue;
+      const uw = 1 - du / 2.6;
+      for (let v = 0; v < SPIT_V; v++) {
+        const dv = Math.abs(v - targetV);
+        if (dv > 2.2) continue;
+        const vw = 1 - dv / 2.2;
+        const idx = v * SPIT_U + u;
+        spitGrid[idx] = Math.max(0.05, spitGrid[idx] - dt * 2.8 * uw * vw);
+        spitCarve[idx] = Math.min(0.42, spitCarve[idx] + dt * 0.19 * uw * vw);
+        spitDirty = true;
+      }
+    }
+  }
+
+  function updateLiveSpit(dt) {
+    if (!vealSpit || !spitGrid) return;
+    // Re-brown sectors rotating past the glowing ceramic burners (+Z back side)
+    const rot = vealSpit.rotation.y;
+    const bx = -Math.sin(rot), bz = Math.cos(rot); // local angle facing +Z burners (R_y(-rot) * (0,0,1))
+    let bAng = Math.atan2(bx, bz);
+    if (bAng < 0) bAng += Math.PI * 2;
+    const burnerU = (bAng / (Math.PI * 2)) * SPIT_U;
+
+    for (let u = 0; u < SPIT_U; u++) {
+      let du = Math.abs(u - burnerU);
+      du = Math.min(du, SPIT_U - du);
+      if (du < 5.5) {
+        const heat = (1 - du / 5.5) * dt * 0.24;
+        for (let v = 0; v < SPIT_V; v++) {
+          const idx = v * SPIT_U + u;
+          if (spitGrid[idx] < 1) {
+            spitGrid[idx] = Math.min(1, spitGrid[idx] + heat);
+            spitDirty = true;
+          }
+        }
+      }
+    }
+
+    spitFlushTimer += dt;
+    if (!spitDirty || spitFlushTimer < 0.08) return;
+    spitFlushTimer = 0;
+    spitDirty = false;
+
+    // 1. Update live roast texture (blends fresh-cut paler inner meat over browned base)
+    vealSpitCtx.putImageData(vealSpitBaseImg, 0, 0);
+    const w = vealSpitCanvas.width, h = vealSpitCanvas.height;
+    const cellW = w / SPIT_U, cellH = h / SPIT_V;
+    for (let v = 0; v < SPIT_V; v++) {
+      for (let u = 0; u < SPIT_U; u++) {
+        const roast = spitGrid[v * SPIT_U + u];
+        if (roast < 0.96) {
+          const fresh = 1 - roast;
+          vealSpitCtx.fillStyle = `rgba(198,118,86,${(fresh * 0.72).toFixed(2)})`;
+          vealSpitCtx.fillRect(u * cellW - 1, (SPIT_V - 1 - v) * cellH - 1, cellW + 2, cellH + 2);
+        }
+      }
+    }
+    vealSpitTex.needsUpdate = true;
+
+    // 2. Indent real geometry vertices slightly where meat was shaved off
+    const pos = vealMeatMesh.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const bx0 = vealSpitBasePos[i * 3];
+      const by0 = vealSpitBasePos[i * 3 + 1];
+      const bz0 = vealSpitBasePos[i * 3 + 2];
+      const r = Math.hypot(bx0, bz0);
+      if (r < 0.03) continue;
+      let ang = Math.atan2(bx0, bz0);
+      if (ang < 0) ang += Math.PI * 2;
+      const u = Math.min(SPIT_U - 1, Math.floor((ang / (Math.PI * 2)) * SPIT_U));
+      const v = Math.min(SPIT_V - 1, Math.max(0, Math.floor((by0 / 0.78) * SPIT_V)));
+      const carve = spitCarve[v * SPIT_U + u];
+      if (carve > 0.001) {
+        const scale = Math.max(0.55, 1 - carve);
+        pos.setX(i, bx0 * scale);
+        pos.setZ(i, bz0 * scale);
+      }
+    }
+    pos.needsUpdate = true;
+    vealMeatMesh.geometry.computeVertexNormals();
   }
 
   function makeBottleGeometry() {
@@ -806,10 +1170,12 @@ import * as THREE from "three";
     const inner = rod(x, 2.46, z, 0.16, 0.02, 0.16, mats.brass, scene, false, false);
     inner.position.y = 2.58;
     ball(x, 2.42, z, 0.075, 0.095, 0.075, mats.bulbWarm, scene, false, false);
-    const light = new THREE.PointLight(0xffcb85, 8.5, 6.2, 2);
+    const light = new THREE.PointLight(0xffcb85, 3.6, 5.2, 2);
     light.position.set(x, 2.34, z);
     light.userData.pendant = true;
     scene.add(light);
+    // Very subtle warm haze cone beneath the pendant shade
+    addLightCone(x, 2.40, z, 0.16, 0.88, 1.35, 0xffc97d, 0.04);
     return shade;
   }
 
@@ -871,6 +1237,38 @@ import * as THREE from "three";
     box(3.62, 1.15, -3.35, 0.12, 0.16, 0.14, mats.steel);
     rod(3.62, 1.12, -3.75, 0.05, 0.11, 0.05, mats.sauceSpicy);
 
+    // Glowing red-amber neon "DÖNER" sign mounted inside front window
+    const neonPlane = new THREE.Mesh(new THREE.PlaneGeometry(1.55, 0.48), mats.neonSign);
+    neonPlane.position.set(0.55, 2.42, -5.24);
+    scene.add(neonPlane);
+    const neonLight = new THREE.PointLight(0xff5228, 3.6, 3.8, 2);
+    neonLight.position.set(0.55, 2.36, -4.92);
+    scene.add(neonLight);
+
+    // Subtle animated headlight/taillight bokeh streaks gliding past on the street outside
+    for (let i = 0; i < 2; i++) {
+      const carColor = i === 0 ? 0xffdfb0 : 0xff3b28;
+      const car = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.15, 0.24),
+        new THREE.MeshBasicMaterial({
+          color: carColor,
+          transparent: true,
+          opacity: 0.42,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false
+        })
+      );
+      car.position.set(i === 0 ? -5 : 5, 1.38 + i * 0.06, -6.55);
+      car.userData = { speed: i === 0 ? 2.6 : -3.4, dir: i === 0 ? 1 : -1 };
+      scene.add(car);
+      streetCars.push(car);
+    }
+
+    // Contact shadows under bar stools and eat-in shelf area
+    for (const sz of [-3.05, -4.05]) addContactShadow(3.15, 0.005, sz, 0.56, 0.56, 0.68);
+    addContactShadow(0, 0.005, -1.05, 7.1, 1.45, 0.72);
+    addContactShadow(0, 0.005, 1.48, 8.0, 1.25, 0.74);
+
     // Subtle blue evening street fill light from storefront
     const streetLight = new THREE.DirectionalLight(0x6e94c8, 0.55);
     streetLight.position.set(-1.5, 2.4, -6.5);
@@ -913,9 +1311,21 @@ import * as THREE from "three";
       mound.scale.set(0.36, 0.09, 0.30);
       // Extra chunky 3D details on top so it reads crisp up close
       if (p.garnish === "tomato") {
-        for (let i = 0; i < 4; i++) {
-          const sl = rod(-0.1 + i * 0.065, 0.072, (i % 2 ? -0.05 : 0.05), 0.068, 0.012, 0.068, i % 2 ? mats.tomatoSolid : mats.cucumberSolid, panGroup, false, false);
-          sl.rotation.z = (i - 1.5) * 0.25;
+        for (let i = 0; i < 6; i++) {
+          const sl = rod(-0.12 + (i % 3) * 0.11, 0.072 + (i > 2 ? 0.01 : 0), (i > 2 ? -0.06 : 0.06), 0.072, 0.013, 0.072, i % 2 ? mats.tomatoSolid : mats.cucumberSolid, panGroup, false, false);
+          sl.rotation.z = (i - 2.5) * 0.22;
+        }
+      } else if (p.garnish === "onion") {
+        // Chunky white feta cubes + pickled green peperoni
+        const fetaMat = new THREE.MeshStandardMaterial({ color: 0xf6f1e2, roughness: 0.85 });
+        const pepMat = new THREE.MeshStandardMaterial({ color: 0x6ea62e, roughness: 0.36 });
+        for (let i = 0; i < 4; i++) box(-0.11 + i * 0.07, 0.076, (i % 2 ? -0.05 : 0.04), 0.036, 0.032, 0.034, fetaMat, panGroup, false, false).rotation.y = i * 0.7;
+        for (let i = 0; i < 2; i++) rod(-0.04 + i * 0.09, 0.078, i === 0 ? 0.06 : -0.06, 0.022, 0.11, 0.022, pepMat, panGroup, false, false).rotation.z = Math.PI / 2 - 0.3 + i * 0.6;
+      } else if (p.garnish === "lettuce" || p.garnish === "cabbage") {
+        const sm = p.garnish === "lettuce" ? mats.lettuce : mats.cabbage;
+        for (let i = 0; i < 5; i++) {
+          const tuft = ball(-0.11 + i * 0.055, 0.072 + (i % 2) * 0.012, (i % 2 ? -0.04 : 0.05), 0.09, 0.042, 0.08, sm, panGroup, false, false);
+          tuft.rotation.y = i * 0.8;
         }
       }
       // Small stainless serving tongs leaning on back edge
@@ -923,17 +1333,21 @@ import * as THREE from "three";
       tGrip.rotation.x = -0.65;
     });
 
-    // Tempered glass sneeze-guard vitrine (sloped front + flat top shelf facing customer)
-    const frontPane = new THREE.Mesh(new THREE.PlaneGeometry(2.04, 0.44), mats.glass);
+    // Tempered glass sneeze-guard vitrine (toned-down reflections so salads stay vivid and glare-free)
+    const frontPane = new THREE.Mesh(new THREE.PlaneGeometry(2.04, 0.44), mats.vitrineGlass);
     frontPane.position.set(vitrineX, 1.18, -1.40);
     frontPane.rotation.x = 0.28;
     scene.add(frontPane);
-    const topPane = new THREE.Mesh(new THREE.PlaneGeometry(2.04, 0.30), mats.glass);
+    const frostBand = new THREE.Mesh(new THREE.PlaneGeometry(2.02, 0.16), mats.glassFrosted);
+    frostBand.position.set(vitrineX, 1.06, -1.425);
+    frostBand.rotation.x = 0.28;
+    scene.add(frostBand);
+    const topPane = new THREE.Mesh(new THREE.PlaneGeometry(2.04, 0.30), mats.vitrineGlass);
     topPane.position.set(vitrineX, 1.385, -1.19);
     topPane.rotation.x = -Math.PI / 2;
     scene.add(topPane);
     for (const gx of [-1.17, 0.87]) {
-      const sidePane = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.42), mats.glass);
+      const sidePane = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.42), mats.vitrineGlass);
       sidePane.position.set(gx, 1.17, -1.24);
       sidePane.rotation.y = Math.PI / 2;
       scene.add(sidePane);
@@ -944,10 +1358,10 @@ import * as THREE from "three";
     }
     // Horizontal chrome front rail
     box(vitrineX, 1.39, -1.34, 2.06, 0.022, 0.022, mats.chrome);
-    // Cool crisp LED strip tucked inside vitrine lighting the salads
-    box(vitrineX, 1.355, -1.12, 1.92, 0.018, 0.03, mats.ledCool, scene, false, false);
-    const saladLight = new THREE.PointLight(0xd9f6ff, 4.2, 2.8, 2);
-    saladLight.position.set(vitrineX, 1.30, -1.18);
+    // Soft cool LED strip tucked inside vitrine lighting the salads without glare
+    box(vitrineX, 1.355, -1.12, 1.92, 0.015, 0.026, mats.ledCool, scene, false, false);
+    const saladLight = new THREE.PointLight(0xeef6f9, 0.65, 2.4, 2);
+    saladLight.position.set(vitrineX, 1.31, -1.18);
     scene.add(saladLight);
 
     // --- 2. SAUCE SQUEEZE BOTTLES (Kräuter, Knoblauch, Scharf) ---
@@ -967,9 +1381,16 @@ import * as THREE from "three";
     });
 
     // --- 3. PLAYER'S COUNTERTOP PREP BOARD & FOIL SHEET (facing customer!) ---
+    addContactShadow(PREP_BOARD_POS.x, 0.972, PREP_BOARD_POS.z, 0.80, 0.40, 0.55);
     box(PREP_BOARD_POS.x, 0.982, PREP_BOARD_POS.z, 0.72, 0.024, 0.34, mats.cuttingBoard);
     foilSheet = addMesh(new THREE.PlaneGeometry(0.38, 0.28), mats.foil, PREP_BOARD_POS.x, 0.996, PREP_BOARD_POS.z, 1, 1, 1, scene, false, true);
     foilSheet.rotation.x = -Math.PI / 2;
+    // Scattered sesame/herb/chili crumbs on cutting board (visible while building!)
+    breadCrumbsDecal = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.28), mats.crumbDecal);
+    breadCrumbsDecal.position.set(PREP_BOARD_POS.x, 0.995, PREP_BOARD_POS.z);
+    breadCrumbsDecal.rotation.x = -Math.PI / 2;
+    breadCrumbsDecal.visible = false;
+    scene.add(breadCrumbsDecal);
 
     // Animated stainless steel tongs (visible while scooping salad into bread)
     animTongs = new THREE.Group();
@@ -1038,6 +1459,25 @@ import * as THREE from "three";
     box(tillX + 0.12, 1.24, -1.24, 0.16, 0.09, 0.05, mats.black);
     // Brass coin tray facing customer
     box(tillX - 0.36, 0.98, -1.16, 0.20, 0.02, 0.16, mats.brass);
+    // Grounded contact shadows on front countertop
+    addContactShadow(stations.bread.x - 0.38, 0.972, -1.08, 0.64, 0.50, 0.55);
+    addContactShadow(stations.bread.x + 0.30, 0.972, -1.06, 0.54, 0.48, 0.62);
+    addContactShadow(1.10, 0.972, -1.08, 0.42, 0.22, 0.55);
+    addContactShadow(tillX, 0.972, -1.02, 0.56, 0.52, 0.64);
+    // Glass "TRINKGELD" tip jar with glinting coins & folded banknote
+    const tipX = tillX - 0.38, tipZ = -0.84;
+    addContactShadow(tipX, 0.972, tipZ, 0.16, 0.16, 0.5);
+    rod(tipX, 1.045, tipZ, 0.11, 0.15, 0.11, mats.glass, scene, false, false);
+    rod(tipX, 1.025, tipZ, 0.088, 0.022, 0.088, mats.brass, scene, false, false);
+    const bill = box(tipX + 0.01, 1.07, tipZ, 0.04, 0.085, 0.008, new THREE.MeshStandardMaterial({ color: 0x5d8d67, roughness: 0.78 }), scene, false, false);
+    bill.rotation.z = 0.28;
+    const tipLbl = new THREE.Mesh(new THREE.PlaneGeometry(0.095, 0.048), mats.tipLabel);
+    tipLbl.position.set(tipX, 1.055, tipZ + 0.058);
+    scene.add(tipLbl);
+    // Stainless napkin dispenser on customer counter corner
+    box(-1.32, 1.045, -1.24, 0.14, 0.15, 0.14, mats.steel);
+    box(-1.32, 1.045, -1.312, 0.10, 0.11, 0.01, mats.cuttingBoard, scene, false, false);
+    addContactShadow(-1.32, 0.972, -1.24, 0.20, 0.20, 0.5);
   }
 
   function buildSpitAssembly(x, z, meatMat, scale = 1) {
@@ -1045,9 +1485,12 @@ import * as THREE from "three";
     unit.position.set(x, COUNTER_TOP_Y, z);
     scene.add(unit);
 
-    // Stainless base cabinet & grease drip tray
+    // Stainless base cabinet & grease drip tray + glistening amber fat pool!
     box(0, 0.055, 0, 0.72 * scale, 0.11, 0.60 * scale, mats.steel, unit);
     box(0, 0.115, -0.04, 0.56 * scale, 0.03, 0.44 * scale, mats.steelDark, unit);
+    const pool = addMesh(new THREE.PlaneGeometry(0.50 * scale, 0.38 * scale), mats.fatPool, 0, 0.132, -0.04, 1, 1, 1, unit, false, false);
+    pool.rotation.x = -Math.PI / 2;
+    addContactShadow(x, 0.972, z, 0.84 * scale, 0.72 * scale, 0.68);
     // Rear vertical reflector housing box
     box(0, 0.68, 0.20, 0.68 * scale, 1.16, 0.24, mats.steel, unit);
     // Side heat shield wings
@@ -1074,6 +1517,7 @@ import * as THREE from "three";
     rod(0, 0.08, 0, 0.22 * scale, 0.025, 0.22 * scale, mats.steel, rotor);
     const meat = addMesh(makeSpitGeometry(0.76 * scale, 0.135 * scale, 0.245 * scale), meatMat, 0, 0.09, 0, 1, 1, 1, rotor);
     meat.castShadow = true;
+    rotor.userData.meatMesh = meat;
     return rotor;
   }
 
@@ -1082,14 +1526,30 @@ import * as THREE from "three";
     box(0, 0.46, 1.50, 7.6, 0.92, 0.84, mats.steelDark);
     box(0, 0.945, 1.50, 7.7, 0.05, 0.88, mats.steel);
 
-    // Dual Berlin Döner spits! Main Veal + secondary Chicken
+    // Dual Berlin Döner spits! Main Veal (with LIVE dynamic carving + re-browning!) + secondary Chicken
     vealSpit = buildSpitAssembly(stations.spit.x, 1.48, mats.veal, 1.02);
+    initLiveVealSpit(vealSpit.userData.meatMesh);
     chickenSpit = buildSpitAssembly(0.78, 1.48, mats.chicken, 0.92);
 
+    // Soft glowing grease droplets dripping off both spits into the fat pools
+    for (let i = 0; i < 6; i++) {
+      const dm = new THREE.MeshBasicMaterial({ color: 0xffa638, transparent: true, opacity: 0.9, toneMapped: false });
+      const drop = new THREE.Mesh(geo.sphere, dm);
+      drop.scale.set(0.012, 0.02, 0.012);
+      drop.userData = {
+        spitX: i < 4 ? stations.spit.x : 0.78,
+        phase: Math.random(),
+        ox: (Math.random() - 0.5) * 0.24
+      };
+      scene.add(drop);
+      greaseDrops.push(drop);
+    }
+
     // Warm fiery orange lights illuminating the spits & casting glow into shop
-    const grillLight = new THREE.PointLight(0xff7d30, 11.5, 4.8, 2);
+    const grillLight = new THREE.PointLight(0xff7d30, 12.5, 5.2, 2);
     grillLight.position.set(0.15, 1.65, 1.22);
     scene.add(grillLight);
+    addLightCone(0.16, 2.34, 1.38, 0.65, 1.35, 1.35, 0xff9f45, 0.045);
 
     // Electric rotary Dönermesser resting at veal spit side
     rotaryKnife = new THREE.Group();
@@ -1115,13 +1575,32 @@ import * as THREE from "three";
     // Cylindrical exhaust duct to ceiling
     rod(0.18, 3.12, 1.62, 0.34, 0.90, 0.34, mats.steel);
 
-    // Backline left: takeaway bags, foil roll box & spices
+    // Backline left: takeaway bags, foil roll box with serrated edge, spices & magnetic wall knife bar
     for (let i = 0; i < 4; i++) {
       box(-2.55 + i * 0.18, 1.09, 1.58, 0.15, 0.24, 0.11, mats.paperBag);
     }
+    addContactShadow(-2.28, 0.972, 1.58, 0.84, 0.22, 0.55);
     box(-1.62, 1.04, 1.48, 0.44, 0.14, 0.16, new THREE.MeshStandardMaterial({ color: 0xb03025, roughness: 0.5 }));
+    box(-1.62, 1.09, 1.395, 0.44, 0.02, 0.012, mats.chrome, scene, false, false);
     for (let i = 0; i < 3; i++) {
       rod(-2.35 + i * 0.16, 1.06, 1.25, 0.065, 0.17, 0.065, [mats.sauceSpicy, mats.brass, mats.steel][i]);
+    }
+    // Magnetic knife strip & hanging steel knives on tiled back wall
+    box(-1.72, 1.58, 1.84, 0.62, 0.055, 0.025, mats.black);
+    for (let k = 0; k < 3; k++) {
+      const kx = -1.92 + k * 0.20;
+      const bladeH = k === 0 ? 0.26 : k === 1 ? 0.20 : 0.14;
+      box(kx, 1.48 - bladeH * 0.35, 1.82, 0.032, bladeH, 0.008, mats.chrome, scene, false, false);
+      box(kx, 1.62, 1.82, 0.026, 0.10, 0.022, mats.oak, scene, false, false);
+    }
+    // Hanging stainless utensil rail (ladle, skimmer, spare tongs)
+    rod(-2.65, 1.58, 1.80, 0.016, 0.52, 0.016, mats.chrome, scene, false, false).rotation.z = Math.PI / 2;
+    for (let u = 0; u < 3; u++) {
+      const ux = -2.82 + u * 0.17;
+      rod(ux, 1.42, 1.80, 0.012, 0.30, 0.012, mats.steel, scene, false, false);
+      if (u === 0) ball(ux, 1.25, 1.80, 0.075, 0.03, 0.075, mats.chrome, scene, false, false);
+      else if (u === 1) rod(ux, 1.25, 1.80, 0.085, 0.012, 0.085, mats.steel, scene, false, false);
+      else box(ux, 1.26, 1.80, 0.035, 0.08, 0.015, mats.chrome, scene, false, false);
     }
 
     // Backline right: tall illuminated glass-door beverage fridge (Ayran, Club-Mate, Uludağ, Cola)
@@ -1147,6 +1626,9 @@ import * as THREE from "three";
     const fDoor = new THREE.Mesh(new THREE.PlaneGeometry(0.98, 2.04), mats.glass);
     fDoor.position.set(fx, 1.14, fz - 0.32);
     scene.add(fDoor);
+    const fFrost = new THREE.Mesh(new THREE.PlaneGeometry(0.96, 0.72), mats.glassFrosted);
+    fFrost.position.set(fx, 0.52, fz - 0.326);
+    scene.add(fFrost);
     rod(fx - 0.42, 1.18, fz - 0.36, 0.025, 0.55, 0.025, mats.chrome);
 
     // Backlit Header Sign above hood & Menu Board with SEK prices
@@ -1170,23 +1652,23 @@ import * as THREE from "three";
     root.visible = false;
     scene.add(root);
 
-    // Quartered toasted Fladenbrot (opened pocket)
+    // Quartered toasted Fladenbrot (opened pocket with diagonal Kontaktgrill char stripes!)
     const triGeo = makeTriBreadGeometry(0.25, 0.055);
-    const bottomHalf = addMesh(triGeo, mats.bread, 0, 0.028, 0.01, 1, 0.72, 1, root);
+    const bottomHalf = addMesh(triGeo, mats.breadToasted, 0, 0.028, 0.01, 1, 0.72, 1, root);
     bottomHalf.rotation.x = 0.08;
-    const topFlap = addMesh(triGeo, mats.bread, 0, 0.085, -0.07, 0.96, 0.56, 0.92, root);
+    const topFlap = addMesh(triGeo, mats.breadToasted, 0, 0.085, -0.07, 0.96, 0.56, 0.92, root);
     topFlap.rotation.x = -0.58; // Flipped open toward customer so filling is visible!
     const crumb = addMesh(triGeo, mats.breadCrumb, 0, 0.052, 0, 0.88, 0.35, 0.88, root, false, false);
     crumb.position.y = 0.05;
 
-    // 1. Hot shaved meat layer
+    // 1. Hot shaved meat layer (curled 3D meat ribbons!)
     const meatGroup = new THREE.Group();
     root.add(meatGroup);
-    for (let i = 0; i < 14; i++) {
-      const strip = new THREE.Mesh(geo.box, mats.meatRibbon);
-      strip.position.set((Math.random() - 0.5) * 0.14, 0.068 + (i % 3) * 0.014, (Math.random() - 0.5) * 0.10);
-      strip.scale.set(0.06 + Math.random() * 0.05, 0.01, 0.022 + Math.random() * 0.015);
-      strip.rotation.set((Math.random() - 0.5) * 0.4, Math.random() * Math.PI, (Math.random() - 0.5) * 0.35);
+    for (let i = 0; i < 18; i++) {
+      const strip = new THREE.Mesh(ribbonGeo, mats.meatRibbon);
+      strip.position.set((Math.random() - 0.5) * 0.14, 0.068 + (i % 3) * 0.015, (Math.random() - 0.5) * 0.10);
+      strip.scale.setScalar(0.95 + Math.random() * 0.5);
+      strip.rotation.set(-Math.PI / 2 + (Math.random() - 0.5) * 0.7, Math.random() * Math.PI, (Math.random() - 0.5) * 0.6);
       strip.castShadow = true;
       meatGroup.add(strip);
     }
@@ -1245,11 +1727,11 @@ import * as THREE from "three";
     box(0.085, 0.025, -0.05, 0.014, 0.05, 0.20, mats.steel, heldScoop, false, false);
     box(0, 0.025, 0.045, 0.18, 0.05, 0.014, mats.steel, heldScoop, false, false);
     scoopMeatGroup = new THREE.Group();
-    for (let i = 0; i < 11; i++) {
-      const s = new THREE.Mesh(geo.box, mats.meatRibbon);
+    for (let i = 0; i < 14; i++) {
+      const s = new THREE.Mesh(ribbonGeo, mats.meatRibbon);
       s.position.set((Math.random() - 0.5) * 0.12, 0.02 + (i % 3) * 0.015, -0.05 + (Math.random() - 0.5) * 0.11);
-      s.scale.set(0.05, 0.01, 0.024);
-      s.rotation.set(Math.random() * 0.5, Math.random() * Math.PI, Math.random() * 0.4);
+      s.scale.setScalar(0.85 + Math.random() * 0.45);
+      s.rotation.set(-Math.PI / 2 + (Math.random() - 0.5) * 0.6, Math.random() * Math.PI, (Math.random() - 0.5) * 0.5);
       scoopMeatGroup.add(s);
     }
     heldScoop.add(scoopMeatGroup);
@@ -1283,83 +1765,197 @@ import * as THREE from "three";
     markerGroup.visible = false;
   }
 
-  // Upgraded casual Berlin street customers (NO waiter aprons!)
+  // Sculpted organic human head, torso & limb geometry builders
+  let humanTorsoGeo = null, humanHeadGeo = null, humanLegGeo = null, humanSmileGeo = null;
+  function ensureHumanGeos() {
+    if (humanTorsoGeo) return;
+    // Contoured torso profile (hips -> waist -> chest -> rounded sloped shoulders)
+    humanTorsoGeo = new THREE.LatheGeometry([
+      new THREE.Vector2(0.01, -0.32),
+      new THREE.Vector2(0.165, -0.30),
+      new THREE.Vector2(0.185, -0.20),
+      new THREE.Vector2(0.172, -0.02),
+      new THREE.Vector2(0.205, 0.14),
+      new THREE.Vector2(0.215, 0.24),
+      new THREE.Vector2(0.175, 0.31),
+      new THREE.Vector2(0.085, 0.335),
+      new THREE.Vector2(0.01, 0.338)
+    ], 24);
+    humanTorsoGeo.scale(1.06, 1.0, 0.64);
+    humanTorsoGeo.computeVertexNormals();
+
+    // Sculpted human head (tapered jaw/chin -> cheeks -> rounded cranium)
+    humanHeadGeo = new THREE.LatheGeometry([
+      new THREE.Vector2(0.005, -0.145),
+      new THREE.Vector2(0.055, -0.132),
+      new THREE.Vector2(0.088, -0.095),
+      new THREE.Vector2(0.106, -0.03),
+      new THREE.Vector2(0.112, 0.035),
+      new THREE.Vector2(0.114, 0.085),
+      new THREE.Vector2(0.098, 0.135),
+      new THREE.Vector2(0.062, 0.162),
+      new THREE.Vector2(0.005, 0.17)
+    ], 24);
+    humanHeadGeo.scale(0.95, 1.0, 1.05);
+    humanHeadGeo.computeVertexNormals();
+
+    // Tapered leg trouser tube (wider thigh -> gentle knee -> slim ankle)
+    humanLegGeo = new THREE.LatheGeometry([
+      new THREE.Vector2(0.01, -0.78),
+      new THREE.Vector2(0.058, -0.77),
+      new THREE.Vector2(0.064, -0.58),
+      new THREE.Vector2(0.072, -0.38),
+      new THREE.Vector2(0.086, -0.16),
+      new THREE.Vector2(0.090, -0.02),
+      new THREE.Vector2(0.01, 0.0)
+    ], 16);
+    humanLegGeo.computeVertexNormals();
+
+    humanSmileGeo = new THREE.TorusGeometry(0.028, 0.006, 8, 16, Math.PI);
+  }
+
+  // Sculpted, natural-proportioned Berlin street customers (NO square boxes!)
   function createCustomer(index, isQueue = false) {
+    ensureHumanGeos();
     const root = new THREE.Group();
     const jacket = mats.jackets[(index - 1) % mats.jackets.length];
     const hoodie = mats.hoodies[(index - 1) % mats.hoodies.length];
     const pants = mats.pants[(index - 1) % mats.pants.length];
     const skin = mats.skins[(index - 1) % mats.skins.length];
     const hair = mats.hairs[(index - 1) % mats.hairs.length];
+    const eyeWhite = new THREE.MeshStandardMaterial({ color: 0xf4f1eb, roughness: 0.3 });
+    const irisColors = [0x3d2a1c, 0x3b5848, 0x2f4b6e, 0x221b18];
+    const irisMat = new THREE.MeshStandardMaterial({ color: irisColors[(index - 1) % irisColors.length], roughness: 0.25 });
+    const lipMat = new THREE.MeshStandardMaterial({ color: 0x99564b, roughness: 0.58 });
     const heightScale = 0.96 + ((index * 37) % 10) * 0.012;
 
-    // Legs & sneakers
+    // Rounded pelvis blending legs smoothly into torso
+    const pelvis = ball(0, 0.85, 0, 0.32, 0.20, 0.21, pants, root);
+    pelvis.castShadow = true;
+
+    // Tapered human legs & sculpted rounded sneakers
     const legs = [];
     for (const s of [-1, 1]) {
       const leg = new THREE.Group();
-      leg.position.set(s * 0.11, 0.82, 0);
-      rod(0, -0.39, 0, 0.16, 0.78, 0.17, pants, leg);
-      box(0, -0.78, 0.045, 0.13, 0.09, 0.26, mats.black, leg);
-      box(0, -0.82, 0.045, 0.135, 0.025, 0.265, mats.cuttingBoard, leg);
+      leg.position.set(s * 0.095, 0.84, 0);
+      addMesh(humanLegGeo, pants, 0, 0, 0, 1, 1, 1, leg);
+      // Rounded sneaker (sole + upper + curved toe cap)
+      ball(0, -0.785, 0.045, 0.115, 0.075, 0.24, mats.black, leg);
+      ball(0, -0.815, 0.045, 0.122, 0.032, 0.25, mats.cuttingBoard, leg);
       root.add(leg);
       legs.push(leg);
     }
 
-    // Layered torso (open casual jacket over hoodie)
+    // Contoured torso (sculpted jacket over subtle inner hoodie neckline & collar)
     const torso = new THREE.Group();
-    torso.position.set(0, 1.15, 0);
+    torso.position.set(0, 1.19, 0);
     root.add(torso);
-    box(0, 0, 0, 0.44, 0.62, 0.26, hoodie, torso);
-    // Open jacket side panels
-    box(-0.14, 0, 0.02, 0.20, 0.60, 0.27, jacket, torso);
-    box(0.14, 0, 0.02, 0.20, 0.60, 0.27, jacket, torso);
-    // Shoulder cap softness
-    rod(0, 0.26, 0, 0.24, 0.46, 0.24, jacket, torso).rotation.z = Math.PI / 2;
+    addMesh(humanTorsoGeo, jacket, 0, 0, 0, 1, 1, 1, torso);
+    // Visible inner hoodie/shirt V-front + soft collar roll
+    const chestShirt = ball(0, 0.11, 0.075, 0.16, 0.34, 0.14, hoodie, torso, false, true);
+    chestShirt.scale.set(0.15, 0.34, 0.15);
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.105, 0.032, 10, 20), index % 2 === 0 ? hoodie : jacket);
+    collar.rotation.x = Math.PI / 2;
+    collar.position.set(0, 0.31, 0.01);
+    torso.add(collar);
 
-    // Arms
+    // Subtle crossbody sling bag strap on alternate customers for Berlin realism
+    if (index % 2 === 1) {
+      const strap = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.016, 6, 20), mats.black);
+      strap.position.set(0, 0.04, 0.01);
+      strap.scale.set(0.95, 1.25, 0.56);
+      strap.rotation.z = 0.62;
+      torso.add(strap);
+    }
+
+    // Articulated 2-segment human arms (rounded shoulder -> upper arm -> bent forearm -> sculpted hand)
     const arms = [];
     for (const s of [-1, 1]) {
       const arm = new THREE.Group();
-      arm.position.set(s * 0.27, 0.24, 0);
-      rod(0, -0.24, 0, 0.13, 0.50, 0.13, jacket, arm);
-      ball(0, -0.51, 0.01, 0.11, 0.11, 0.10, skin, arm);
+      arm.position.set(s * 0.235, 0.23, 0);
+      // Rounded shoulder deltoid cap
+      ball(0, 0, 0, 0.125, 0.125, 0.125, jacket, arm);
+      // Upper arm slightly angled outward naturally
+      const upper = rod(s * 0.018, -0.14, 0.005, 0.098, 0.26, 0.098, jacket, arm);
+      upper.rotation.z = s * 0.08;
+      // Forearm slightly bent forward at elbow (natural relaxed stance!)
+      const elbow = new THREE.Group();
+      elbow.position.set(s * 0.03, -0.26, 0.01);
+      elbow.rotation.x = -0.26;
+      arm.add(elbow);
+      ball(0, 0, 0, 0.092, 0.092, 0.092, jacket, elbow);
+      rod(0, -0.12, 0, 0.084, 0.24, 0.084, jacket, elbow);
+      // Ribbed cuff & rounded hand + thumb
+      rod(0, -0.24, 0, 0.088, 0.035, 0.088, hoodie, elbow, false, false);
+      ball(0, -0.285, 0.01, 0.072, 0.092, 0.062, skin, elbow);
+      ball(-s * 0.03, -0.275, 0.025, 0.028, 0.042, 0.028, skin, elbow);
       torso.add(arm);
       arms.push(arm);
     }
 
-    // Neck & expressive head
-    rod(0, 0.36, 0, 0.12, 0.15, 0.12, skin, torso);
+    // Smooth cylindrical neck blending into sculpted jaw & head
+    rod(0, 0.36, 0, 0.105, 0.14, 0.105, skin, torso);
     const head = new THREE.Group();
-    head.position.set(0, 0.56, 0.01);
+    head.position.set(0, 0.54, 0.01);
     torso.add(head);
-    ball(0, 0, 0, 0.28, 0.32, 0.28, skin, head);
-    // Nose & ears
-    ball(0, -0.02, 0.145, 0.045, 0.07, 0.055, skin, head);
-    ball(-0.14, 0, 0, 0.04, 0.07, 0.05, skin, head);
-    ball(0.14, 0, 0, 0.04, 0.07, 0.05, skin, head);
-    // Hair or beanie variation
+    addMesh(humanHeadGeo, skin, 0, 0, 0, 1, 1, 1, head);
+
+    // Sculpted nose bridge + tip + rounded ears
+    const nose = ball(0, -0.01, 0.118, 0.032, 0.056, 0.042, skin, head);
+    nose.rotation.x = 0.22;
+    ball(-0.11, 0.005, -0.005, 0.028, 0.058, 0.04, skin, head);
+    ball(0.11, 0.005, -0.005, 0.028, 0.058, 0.04, skin, head);
+
+    // Varied natural hairstyles or cuffed knit beanie
     if (index % 3 === 0) {
-      ball(0, 0.095, -0.01, 0.30, 0.20, 0.30, jacket, head);
+      // Cozy Berlin knit beanie with ribbed cuff
+      ball(0, 0.075, -0.008, 0.232, 0.195, 0.245, jacket, head);
+      const cuff = new THREE.Mesh(new THREE.TorusGeometry(0.112, 0.026, 8, 22), jacket);
+      cuff.rotation.x = Math.PI / 2 - 0.15;
+      cuff.position.set(0, 0.072, 0.004);
+      head.add(cuff);
+    } else if (index % 3 === 1) {
+      // Swept short layered hair
+      ball(0, 0.095, -0.018, 0.232, 0.145, 0.252, hair, head);
+      ball(0.035, 0.115, 0.055, 0.14, 0.07, 0.11, hair, head);
+      ball(0, 0.015, -0.085, 0.21, 0.16, 0.11, hair, head);
     } else {
-      ball(0, 0.10, -0.02, 0.30, 0.17, 0.29, hair, head);
-      box(0, 0.02, -0.09, 0.27, 0.16, 0.13, hair, head);
+      // Longer shoulder-skimming rounded bob
+      ball(0, 0.092, -0.018, 0.238, 0.16, 0.252, hair, head);
+      ball(-0.095, -0.015, -0.04, 0.095, 0.22, 0.14, hair, head);
+      ball(0.095, -0.015, -0.04, 0.095, 0.22, 0.14, hair, head);
+      ball(0, -0.01, -0.085, 0.215, 0.22, 0.11, hair, head);
     }
+
+    // Expressive eyes (white sclera + colored iris + pupil glint!) & angled brows
     const eyes = [];
-    for (const ex of [-0.06, 0.06]) {
-      const e = ball(ex, 0.03, 0.13, 0.028, 0.032, 0.018, mats.black, head, false, false);
-      eyes.push(e);
-      // Eyebrows
-      box(ex, 0.065, 0.13, 0.045, 0.012, 0.012, hair, head, false, false);
+    for (const ex of [-0.042, 0.042]) {
+      const eg = new THREE.Group();
+      eg.position.set(ex, 0.028, 0.104);
+      ball(0, 0, 0, 0.034, 0.026, 0.016, eyeWhite, eg, false, false);
+      ball(0, 0, 0.007, 0.018, 0.018, 0.012, irisMat, eg, false, false);
+      ball(0, 0, 0.011, 0.010, 0.010, 0.008, mats.black, eg, false, false);
+      head.add(eg);
+      eyes.push(eg);
+      const brow = box(ex, 0.06, 0.108, 0.038, 0.008, 0.008, hair, head, false, false);
+      brow.rotation.z = ex < 0 ? 0.08 : -0.08;
     }
-    const mouth = box(0, -0.075, 0.128, 0.075, 0.016, 0.014, new THREE.MeshStandardMaterial({ color: 0x703932, roughness: 0.7 }), head, false, false);
+
+    // Curved smile arc
+    const mouth = new THREE.Mesh(humanSmileGeo, lipMat);
+    mouth.position.set(0, -0.056, 0.105);
+    mouth.rotation.z = Math.PI;
+    head.add(mouth);
 
     // Held kebab slot (appears after handover!)
     const heldKebab = buildPrepKebabCopy();
-    heldKebab.position.set(0.12, -0.34, 0.22);
+    heldKebab.position.set(0.08, -0.44, 0.20);
     heldKebab.scale.setScalar(0.85);
     heldKebab.visible = false;
     arms[1].add(heldKebab);
 
+    // Contact shadow right under customer's feet
+    addContactShadow(0, 0.008, 0, 0.62, 0.62, 0.58, root);
     root.scale.setScalar(heightScale);
     const spot = isQueue ? QUEUE_SPOT : CUSTOMER_SPOT;
     root.position.copy(spot);
@@ -1408,13 +2004,14 @@ import * as THREE from "three";
     scene.background = new THREE.Color(0x131719);
     scene.fog = new THREE.Fog(0x131719, 10, 22);
 
+    initHelperTextures();
     buildEnvironmentMap();
 
     // High-contrast warm/cool lighting instead of washed-out hemisphere light
-    const hemi = new THREE.HemisphereLight(0xd9e8ff, 0x3b2c20, 0.55);
+    const hemi = new THREE.HemisphereLight(0xcce0ff, 0x3b2a1e, 0.48);
     scene.add(hemi);
 
-    const key = new THREE.DirectionalLight(0xffe0b2, 1.35);
+    const key = new THREE.DirectionalLight(0xffe0b2, 1.45);
     key.position.set(-2.4, 4.6, 1.6);
     key.castShadow = true;
     key.shadow.mapSize.set(1024, 1024);
@@ -1441,6 +2038,19 @@ import * as THREE from "three";
     activeCustomer = createCustomer(1, false);
     queueCustomer = createCustomer(2, true);
     clock = new THREE.Clock();
+
+    // Subtle cinematic bloom post-processing (safe fallback to plain renderer if addon fails)
+    try {
+      composer = new EffectComposer(renderer);
+      composer.addPass(new RenderPass(scene, camera));
+      bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.15, 0.36, 1.05);
+      composer.addPass(bloomPass);
+      composer.addPass(new OutputPass());
+      useBloom = true;
+    } catch (err) {
+      console.warn("Post-processing fallback:", err);
+      useBloom = false;
+    }
   }
 
   // ---------- Layered Procedural Web Audio ----------
@@ -1534,13 +2144,13 @@ import * as THREE from "three";
   }
 
   function spawnMeatRibbon() {
-    const r = new THREE.Mesh(geo.box, mats.meatRibbon);
+    const r = new THREE.Mesh(ribbonGeo, mats.meatRibbon);
     r.position.set(
       stations.spit.x + (Math.random() - 0.5) * 0.18,
       1.35 + Math.random() * 0.32,
       1.20 - Math.random() * 0.08
     );
-    r.scale.set(0.048, 0.008, 0.022);
+    r.scale.setScalar(0.85 + Math.random() * 0.5);
     r.userData = {
       vel: new THREE.Vector3((Math.random() - 0.5) * 0.35, -0.35 - Math.random() * 0.3, -0.25 - Math.random() * 0.2),
       rot: new THREE.Vector3(Math.random() * 8, Math.random() * 8, Math.random() * 8),
@@ -1576,6 +2186,7 @@ import * as THREE from "three";
     if (animBottle) animBottle.visible = false;
     tongsAnim = null; bottleAnim = null;
     if (foilSheet) foilSheet.visible = true;
+    if (breadCrumbsDecal) breadCrumbsDecal.visible = false;
   }
 
   function currentTask() {
@@ -1615,6 +2226,7 @@ import * as THREE from "three";
     // Lay open Fladenbrot directly on the customer-facing prep board!
     prepKebab.visible = true;
     prepKebab.scale.setScalar(0.88);
+    if (breadCrumbsDecal) breadCrumbsDecal.visible = true;
     say("Turn around and shave hot veal meat from the spit!");
   }
 
@@ -1740,6 +2352,7 @@ import * as THREE from "three";
     fallingRibbons.length = 0;
     for (const p of particles) { scene.remove(p); p.material.dispose(); }
     particles.length = 0;
+    resetLiveSpit();
     resetOrder();
     customerMood = 0; customerNod = 0;
     if (activeCustomer) scene.remove(activeCustomer.root);
@@ -1784,6 +2397,7 @@ import * as THREE from "three";
     fallingRibbons.length = 0;
     for (const p of particles) { scene.remove(p); p.material.dispose(); }
     particles.length = 0;
+    resetLiveSpit();
     if (activeCustomer) scene.remove(activeCustomer.root);
     if (queueCustomer) scene.remove(queueCustomer.root);
     if (customerTransition) {
@@ -1840,9 +2454,10 @@ import * as THREE from "three";
       }
       c.head.rotation.y = Math.sin(t * 0.52) * 0.05;
       const blink = Math.sin(elapsed * 1.4 + c.idleOffset * 3.7) > 0.985 ? 0.12 : 1;
-      for (const e of c.eyes) e.scale.y = blink * 0.032;
+      for (const e of c.eyes) e.scale.y = blink;
       const mood = c === activeCustomer ? customerMood : c.mood;
-      c.mouth.scale.x = THREE.MathUtils.lerp(c.mouth.scale.x, mood > 0.5 ? 0.095 : 0.068, dt * 4);
+      c.mouth.scale.x = THREE.MathUtils.lerp(c.mouth.scale.x, mood > 0.5 ? 1.25 : 0.92, dt * 4);
+      c.mouth.scale.y = THREE.MathUtils.lerp(c.mouth.scale.y, mood > 0.5 ? 1.35 : 0.72, dt * 4);
       if (c.heldKebab.visible) {
         c.arms[1].rotation.x = -0.58;
       } else {
@@ -1879,13 +2494,29 @@ import * as THREE from "three";
   }
 
   function updateEffects(dt) {
-    // Rotate both Döner spits steadily
+    // Rotate both Döner spits steadily & update live browning/carving
     if (vealSpit) vealSpit.rotation.y += dt * 0.42;
     if (chickenSpit) chickenSpit.rotation.y -= dt * 0.36;
+    updateLiveSpit(dt);
+
+    // Subtle animated grease droplets falling from spits into glowing fat pools
+    for (const gd of greaseDrops) {
+      gd.userData.phase = (gd.userData.phase + dt * 1.15) % 1;
+      const p = gd.userData.phase;
+      gd.position.set(gd.userData.spitX + gd.userData.ox, 1.30 - p * p * 0.22, 1.30 + Math.sin(elapsed * 2 + p * 5) * 0.04);
+      gd.material.opacity = (1 - p) * 0.9;
+    }
+
+    // Drifting evening street traffic bokeh lights outside the front storefront
+    for (const car of streetCars) {
+      car.position.x += car.userData.speed * dt;
+      if (car.userData.dir > 0 && car.position.x > 6.2) car.position.x = -6.2;
+      if (car.userData.dir < 0 && car.position.x < -6.2) car.position.x = 6.2;
+    }
 
     // Subtle pulsing infrared burner glow
     spitBurners.forEach((b, i) => {
-      b.material.emissiveIntensity = 3.0 + Math.sin(elapsed * 4.5 + i) * 0.25;
+      b.material.emissiveIntensity = 3.6 + Math.sin(elapsed * 4.5 + i) * 0.32;
     });
 
     // Contact grill closing animation after grabbing bread
@@ -2028,6 +2659,7 @@ import * as THREE from "three";
     const holdingShave = (keys.KeyE || pointerDownHolding) && target && target.type === "spit" && inReach(target);
     if (holdingShave) {
       sliceProgress = Math.min(1, sliceProgress + dt / 1.45);
+      carveSpitAt(sliceProgress, dt);
       knifeSpin = 1;
       if (rotaryKnife) {
         rotaryKnife.position.set(
@@ -2283,6 +2915,13 @@ import * as THREE from "three";
       camera.aspect = window.innerWidth / window.innerHeight;
       camera.updateProjectionMatrix();
     }
+    if (composer) {
+      composer.setPixelRatio(dpr);
+      composer.setSize(window.innerWidth, window.innerHeight);
+    }
+    if (bloomPass) {
+      bloomPass.resolution.set(window.innerWidth, window.innerHeight);
+    }
     hudCanvas.width = Math.floor(window.innerWidth * dpr);
     hudCanvas.height = Math.floor(window.innerHeight * dpr);
   }
@@ -2294,7 +2933,8 @@ import * as THREE from "three";
     const sway = player.bob > 0.01 && screen === "playing" ? Math.sin(elapsed * 11) * 0.022 * player.bob : 0;
     camera.position.set(player.x, player.y + sway, player.z);
     camera.rotation.set(player.pitch, -player.yaw, 0, "YXZ");
-    renderer.render(scene, camera);
+    if (useBloom && composer) composer.render();
+    else renderer.render(scene, camera);
     drawOverlay(window.innerWidth, window.innerHeight);
     requestAnimationFrame(render);
   }
